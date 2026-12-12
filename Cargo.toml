@@ -9,6 +9,13 @@ repository.workspace = true
 readme = "README.md"
 keywords.workspace = true
 categories = ["command-line-utilities", "text-processing"]
+exclude = [
+  ".github/",
+  "AGENTS.md",
+  "mise.toml",
+  "rust-toolchain.toml",
+  "rustfmt.toml",
+]
 
 [[bin]]
 name = "waraqa"

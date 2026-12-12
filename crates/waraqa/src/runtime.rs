@@ -82,17 +82,24 @@ pub(crate) fn build_session(
     path: &Path,
     threads: usize,
 ) -> Result<Session> {
-    let cpu = environment
+    let cpu_device = environment
         .devices()
         .find(|device| matches!(device.ep(), Ok("CPUExecutionProvider")))
         .ok_or_else(|| {
             inference_error("ONNX Runtime does not expose its built-in CPUExecutionProvider device")
         })?;
+    // The CPU arena would retain large temporary buffers across variable-size OCR batches.
+    let cpu_provider = ort::ep::CPU::default()
+        .with_arena_allocator(false)
+        .build()
+        .error_on_failure();
     Session::builder(environment)
         .map_err(inference_error)?
         .with_no_environment_execution_providers()
         .map_err(inference_error)?
-        .with_devices([cpu], None)
+        .with_devices([cpu_device], None)
+        .map_err(inference_error)?
+        .with_execution_providers([cpu_provider])
         .map_err(inference_error)?
         .with_independent_thread_pool()
         .map_err(inference_error)?
