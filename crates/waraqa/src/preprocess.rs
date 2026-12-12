@@ -257,7 +257,7 @@ fn morph_separable(src: &GrayImage, radius: usize, op: MorphOp) -> GrayImage {
 
 fn box_blur(src: &GrayImage, radius: usize) -> GrayImage {
     let (w, h) = (src.width() as usize, src.height() as usize);
-    let k = (2 * radius + 1) as u32;
+    let k = (2 * radius + 1) as u64;
     let raw = src.as_raw();
     let mut tmp = vec![0_u32; w * h];
 
@@ -280,15 +280,15 @@ fn box_blur(src: &GrayImage, radius: usize) -> GrayImage {
     let area = k * k;
     let mut dst = vec![0_u8; w * h];
     for x in 0..w {
-        let mut sum: u32 = tmp[x] * (radius as u32 + 1);
+        let mut sum: u64 = u64::from(tmp[x]) * (radius as u64 + 1);
         for dy in 1..=radius {
-            sum += tmp[dy.min(h - 1) * w + x];
+            sum += u64::from(tmp[dy.min(h - 1) * w + x]);
         }
         dst[x] = ((sum + area / 2) / area).min(255) as u8;
         for y in 1..h {
             let add_y = (y + radius).min(h - 1);
             let sub_y = y.saturating_sub(radius + 1);
-            sum = sum + tmp[add_y * w + x] - tmp[sub_y * w + x];
+            sum = sum + u64::from(tmp[add_y * w + x]) - u64::from(tmp[sub_y * w + x]);
             dst[y * w + x] = ((sum + area / 2) / area).min(255) as u8;
         }
     }
@@ -1115,5 +1115,13 @@ mod tests {
         assert_eq!(gray.as_raw().len(), 64 * 64);
         let (w, ink) = scale_to_height(&gray, 64, 2048);
         assert_eq!((w, ink.len()), (64, 64 * 64));
+    }
+
+    #[test]
+    fn box_blur_handles_large_radius_without_u32_overflow() {
+        // Radius 2050 -> kernel width 4101 -> white sum + area/2 = 4,297,050,355 (> u32::MAX).
+        let white = GrayImage::from_pixel(4, 4, Luma([255]));
+        let blurred = box_blur(&white, 2_050);
+        assert!(blurred.as_raw().iter().all(|&v| v == 255));
     }
 }

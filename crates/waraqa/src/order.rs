@@ -124,6 +124,33 @@ fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usize>,
         return None;
     }
     let g = gutter as f32;
+    let mut left_only = 0_usize;
+    let mut right_only = 0_usize;
+    let mut body_crossing = 0_usize;
+    let mut total_crossing = 0_usize;
+    for b in boxes {
+        let crosses = b.x0 < g && b.x1 > g;
+        if crosses {
+            total_crossing += 1;
+            let c = b.cy();
+            if c >= y_lo && c <= y_hi {
+                body_crossing += 1;
+            }
+        } else if b.width() < 0.6 * width {
+            if b.x1 <= g {
+                left_only += 1;
+            } else if b.x0 >= g {
+                right_only += 1;
+            }
+        }
+    }
+    if left_only < 2
+        || right_only < 2
+        || body_crossing > allowed
+        || total_crossing * 4 >= boxes.len()
+    {
+        return None;
+    }
     let right = boxes
         .iter()
         .enumerate()
@@ -320,5 +347,21 @@ mod tests {
             Box2D::new(1050.0, 220.0, 1650.0, 260.0),
         ];
         assert_eq!(order_lines(&boxes, 1800.0, 1000.0), vec![3, 4, 5, 0, 1, 2]);
+    }
+
+    #[test]
+    fn landscape_single_page_with_wide_alternating_lines_is_not_split_as_spread() {
+        // Six wide lines (>60% of 456 px width) whose horizontal midpoints alternate across
+        // the page midpoint (228 px). Without positive two-column evidence, a naive gutter
+        // check would falsely split them into [0, 2, 4, 1, 3, 5].
+        let boxes = vec![
+            Box2D::new(60.0, 30.0, 420.0, 70.0),   // 0: cx = 240 (> 228)
+            Box2D::new(30.0, 90.0, 400.0, 130.0),  // 1: cx = 215 (< 228)
+            Box2D::new(65.0, 150.0, 425.0, 190.0), // 2: cx = 245 (> 228)
+            Box2D::new(25.0, 210.0, 395.0, 250.0), // 3: cx = 210 (< 228)
+            Box2D::new(70.0, 270.0, 430.0, 310.0), // 4: cx = 250 (> 228)
+            Box2D::new(20.0, 330.0, 390.0, 370.0), // 5: cx = 205 (< 228)
+        ];
+        assert_eq!(order_lines(&boxes, 456.0, 402.0), vec![0, 1, 2, 3, 4, 5]);
     }
 }
