@@ -1,0 +1,25 @@
+[package]
+name = "waraqa"
+version = "0.1.0"
+description = "Fast, offline Arabic OCR for modern and classical (turath) printed books on CPU via ONNX Runtime."
+readme = "README.md"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["text-processing", "computer-vision"]
+
+[dependencies]
+image.workspace = true
+ort.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+unicode-bidi.workspace = true
+
+[lints]
+workspace = true
