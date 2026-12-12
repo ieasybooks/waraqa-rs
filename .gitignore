@@ -2,3 +2,6 @@
 /.models
 *.profraw
 *.profdata
+
+__pycache__/
+*.pyc
