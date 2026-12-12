@@ -1,0 +1,21 @@
+Third-party Rust dependency licenses
+
+Waraqa's own code is Apache-2.0 licensed. Dependency licenses remain unchanged.
+ONNX Runtime notices are distributed separately in licenses/.
+
+{{#each licenses}}
+===============================================================================
+{{name}} ({{id}})
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+  Source: https://crates.io/api/v1/crates/{{crate.name}}/{{crate.version}}/download
+{{#if crate.repository}}
+  Repository: {{{crate.repository}}}
+{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

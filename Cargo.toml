@@ -11,10 +11,15 @@ keywords.workspace = true
 categories = ["command-line-utilities", "text-processing"]
 exclude = [
   ".github/",
+  ".release-please-manifest.json",
   "AGENTS.md",
+  "about.hbs",
+  "about.toml",
   "mise.toml",
+  "release-please-config.json",
   "rust-toolchain.toml",
   "rustfmt.toml",
+  "scripts/",
 ]
 
 [[bin]]
