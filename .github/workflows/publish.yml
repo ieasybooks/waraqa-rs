@@ -1,0 +1,86 @@
+name: Publish to crates.io
+
+# Publishes waraqa and waraqa-cli when a GitHub release is published, using crates.io
+# trusted publishing (or CARGO_REGISTRY_TOKEN for the initial publish of brand-new crates).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this version tag to crates.io
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    if: github.event_name != 'release' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          add-rust-environment-hash-key: false
+      - name: Validate version tag before publishing
+        if: github.event_name == 'release' || inputs.publish
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "waraqa-cli") | .version')
+          if [ "$GITHUB_REF_TYPE" != tag ] || [ "$TAG" != "v$version" ]; then
+            echo "::error::Publishing requires the tag v$version"
+            exit 1
+          fi
+      - run: cargo package --workspace --locked
+
+  publish:
+    needs: check
+    if: github.event_name == 'release' || inputs.publish
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # New crates need an initial token publish before trusted publishing can be configured.
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - name: Authenticate with crates.io
+        id: auth
+        if: env.HAS_TOKEN != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish library before CLI
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "waraqa-cli") | .version')
+          publish_crate() {
+            crate=$1
+            status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' \
+              --user-agent "waraqa-rs release ($GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/$crate/$version")
+            case "$status" in
+              200) echo "$crate $version is already published" ;;
+              404) cargo publish --locked --package "$crate" ;;
+              *) echo "::error::Checking $crate returned HTTP $status"; exit 1 ;;
+            esac
+          }
+          publish_crate waraqa
+          # Wait for crates.io index propagation before publishing waraqa-cli.
+          for _ in $(seq 1 18); do
+            status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+              --user-agent "waraqa-rs release ($GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/waraqa/$version")
+            if [ "$status" = "200" ]; then
+              break
+            fi
+            sleep 5
+          done
+          publish_crate waraqa-cli
