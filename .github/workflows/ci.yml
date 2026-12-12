@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          add-rust-environment-hash-key: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo check -p waraqa --no-default-features --locked
+      - run: cargo test --workspace --locked
+
+  real-models:
+    name: real ONNX v1 parity check
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          add-rust-environment-hash-key: false
+      - name: Provision CPU ONNX Runtime 1.31.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/ort"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz" \
+            -o "$RUNNER_TEMP/ort.tgz"
+          echo "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57  $RUNNER_TEMP/ort.tgz" | sha256sum --check --status
+          tar -xzf "$RUNNER_TEMP/ort.tgz" -C "$RUNNER_TEMP/ort" --strip-components=2 "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0"
+          mv "$RUNNER_TEMP/ort/libonnxruntime.so.1.31.0" "$RUNNER_TEMP/ort/libonnxruntime.so"
+          echo "ORT_DYLIB_PATH=$RUNNER_TEMP/ort/libonnxruntime.so" >> "$GITHUB_ENV"
+      - name: Cache Waraqa v1 ONNX models
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/waraqa-cache
+          key: waraqa-models-v1-${{ hashFiles('crates/waraqa/src/models.rs') }}
+      - name: Download and verify pinned models
+        run: cargo run --locked -- --download --cache-dir "$RUNNER_TEMP/waraqa-cache"
+      - name: Run opt-in real-model tests
+        env:
+          WARAQA_TEST_MODEL_DIR: ${{ runner.temp }}/waraqa-cache/waraqa/v1
+        run: cargo test --workspace --locked -- --ignored --test-threads=1

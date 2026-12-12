@@ -1,0 +1,321 @@
+//! Command-line interface for Waraqa Arabic OCR (`waraqa-cli`).
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, bail};
+use waraqa::{InferenceOptions, LineCrop, Model, Waraqa, models};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Help,
+    Version,
+    Download {
+        model: Model,
+        cache_dir: Option<PathBuf>,
+    },
+    Run(RunArgs),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Page { auto_orient: bool },
+    Line,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunArgs {
+    inputs: Vec<PathBuf>,
+    model: Model,
+    source: ModelSource,
+    runtime_path: Option<PathBuf>,
+    threads: usize,
+    mode: Mode,
+    json: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModelSource {
+    LocalDir(PathBuf),
+    Cache(Option<PathBuf>),
+}
+
+fn default_cache_root() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn usage() -> &'static str {
+    "Usage: waraqa [OPTIONS] <IMAGE>...\n\n\
+     Fast, offline Arabic OCR for modern and classical (turath) printed books on CPU.\n\n\
+     Options:\n\
+       --model <v1|v1-int8>     Model variant (default: v1)\n\
+       --model-dir <DIR>        Directory containing verified ONNX files (skips downloads)\n\
+       --cache-dir <DIR>        Model cache root (models live under <DIR>/waraqa/<model>)\n\
+       --ort-library <PATH>     Explicit path to libonnxruntime shared library\n\
+       --threads <N>            CPU threads per ONNX session (default: 1)\n\
+       --line                   Treat each input as a single text line instead of a full page\n\
+       --json                   Emit structured JSON with line boxes and confidences\n\
+       --no-auto-orient         Disable 90°/270° sideways page detection\n\
+       --download               Download and verify pinned models, then exit\n\
+       -h, --help               Show this help\n\
+       -V, --version            Show version"
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action> {
+    let mut inputs = Vec::new();
+    let mut model = Model::V1;
+    let mut model_dir: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut runtime_path: Option<PathBuf> = None;
+    let mut threads: Option<usize> = None;
+    let mut line_mode = false;
+    let mut json = false;
+    let mut download_only = false;
+    let mut auto_orient = true;
+    let mut positional_only = false;
+
+    let mut it = iter.into_iter();
+    while let Some(arg) = it.next() {
+        if positional_only {
+            inputs.push(PathBuf::from(arg));
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-V" | "--version" => return Ok(Action::Version),
+            "--" => positional_only = true,
+            "--model" => {
+                let val = it
+                    .next()
+                    .context("--model requires a value (v1 or v1-int8)")?;
+                model = val.parse().context("invalid --model")?;
+            }
+            "--model-dir" => {
+                model_dir = Some(PathBuf::from(
+                    it.next().context("--model-dir requires a path")?,
+                ));
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(
+                    it.next().context("--cache-dir requires a path")?,
+                ));
+            }
+            "--ort-library" => {
+                runtime_path = Some(PathBuf::from(
+                    it.next().context("--ort-library requires a path")?,
+                ));
+            }
+            "--threads" => {
+                let val = it.next().context("--threads requires a positive integer")?;
+                let parsed: usize = val.parse().context("invalid --threads")?;
+                if parsed == 0 {
+                    bail!("--threads must be at least 1");
+                }
+                threads = Some(parsed);
+            }
+            "--line" => line_mode = true,
+            "--json" => json = true,
+            "--no-auto-orient" => auto_orient = false,
+            "--download" => download_only = true,
+            other if other.starts_with('-') => bail!("unknown flag: {other}\n\n{}", usage()),
+            path => inputs.push(PathBuf::from(path)),
+        }
+    }
+
+    if model_dir.is_some() && cache_dir.is_some() {
+        bail!("--model-dir and --cache-dir cannot be used together");
+    }
+    if download_only {
+        if model_dir.is_some() {
+            bail!("--download cannot be used with --model-dir");
+        }
+        if !inputs.is_empty()
+            || line_mode
+            || json
+            || !auto_orient
+            || runtime_path.is_some()
+            || threads.is_some()
+        {
+            bail!("--download cannot be combined with image paths or OCR options");
+        }
+        return Ok(Action::Download { model, cache_dir });
+    }
+    if inputs.is_empty() {
+        bail!(
+            "provide at least one image path (or --download)\n\n{}",
+            usage()
+        );
+    }
+
+    let source = match model_dir {
+        Some(dir) => ModelSource::LocalDir(dir),
+        None => ModelSource::Cache(cache_dir),
+    };
+    let mode = if line_mode {
+        Mode::Line
+    } else {
+        Mode::Page { auto_orient }
+    };
+    Ok(Action::Run(RunArgs {
+        inputs,
+        model,
+        source,
+        runtime_path,
+        threads: threads.unwrap_or_else(|| InferenceOptions::default().threads),
+        mode,
+        json,
+    }))
+}
+
+fn run() -> anyhow::Result<()> {
+    let args = match parse_args(env::args().skip(1))? {
+        Action::Help => {
+            println!("{}", usage());
+            return Ok(());
+        }
+        Action::Version => {
+            println!("waraqa {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Action::Download { model, cache_dir } => {
+            let cache = cache_dir.unwrap_or_else(default_cache_root);
+            let model_dir = models::ensure(model, &cache)
+                .with_context(|| format!("ensuring {model} models in {}", cache.display()))?;
+            println!("Verified {model} models in {}", model_dir.display());
+            return Ok(());
+        }
+        Action::Run(args) => args,
+    };
+
+    let needs_lines = matches!(args.mode, Mode::Page { .. });
+    let model_dir = match args.source {
+        ModelSource::LocalDir(dir) => {
+            if needs_lines {
+                models::verify(args.model, &dir)
+            } else {
+                models::verify_reader(args.model, &dir)
+            }
+            .with_context(|| format!("verifying models in {}", dir.display()))?;
+            dir
+        }
+        ModelSource::Cache(cache_dir) => {
+            let cache = cache_dir.unwrap_or_else(default_cache_root);
+            models::ensure(args.model, &cache)
+                .with_context(|| format!("ensuring {} models in {}", args.model, cache.display()))?
+        }
+    };
+
+    let options = InferenceOptions {
+        threads: args.threads,
+        load_line_detector: needs_lines,
+        auto_orient: matches!(args.mode, Mode::Page { auto_orient: true }),
+    };
+    let mut ocr = match args.runtime_path.as_deref() {
+        Some(runtime) => Waraqa::load_with_runtime(args.model, &model_dir, runtime, &options),
+        None => Waraqa::load(args.model, &model_dir, &options),
+    }
+    .context("loading Waraqa ONNX sessions")?;
+
+    let multi = args.inputs.len() > 1;
+    for path in &args.inputs {
+        let img = image::open(path).with_context(|| format!("opening image {}", path.display()))?;
+        match args.mode {
+            Mode::Line => {
+                let rec = ocr
+                    .recognize_line(&img, LineCrop::AutoSplit)
+                    .with_context(|| format!("recognizing line {}", path.display()))?;
+                if args.json {
+                    println!("{}", serde_json::to_string(&rec)?);
+                } else if multi {
+                    println!("{}\t{}", path.display(), rec.text);
+                } else {
+                    println!("{}", rec.text);
+                }
+            }
+            Mode::Page { .. } => {
+                let page = ocr
+                    .recognize_page(&img)
+                    .with_context(|| format!("recognizing page {}", path.display()))?;
+                if args.json {
+                    println!("{}", serde_json::to_string(&page)?);
+                } else {
+                    if multi {
+                        println!("--- {} ---", path.display());
+                    }
+                    println!("{}", page.text());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> anyhow::Result<Action> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn default_cache_root_does_not_double_waraqa_segment() {
+        let dir = models::model_dir(Model::V1, &default_cache_root());
+        let tail: Vec<_> = dir
+            .components()
+            .rev()
+            .take(3)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(tail[0], "v1");
+        assert_eq!(tail[1], "waraqa");
+        assert_ne!(tail.get(2).map(String::as_str), Some("waraqa"));
+    }
+
+    #[test]
+    fn parses_flags_and_rejects_invalid_combinations() {
+        let Action::Run(run) = parse(&[
+            "--model",
+            "v1-int8",
+            "--threads",
+            "2",
+            "--line",
+            "--json",
+            "--",
+            "-dash.png",
+        ])
+        .unwrap() else {
+            panic!("expected Run action");
+        };
+        assert_eq!(run.model, Model::V1Int8);
+        assert_eq!(run.threads, 2);
+        assert_eq!(run.mode, Mode::Line);
+        assert!(run.json);
+        assert_eq!(run.inputs, vec![PathBuf::from("-dash.png")]);
+
+        assert_eq!(parse(&["--help"]).unwrap(), Action::Help);
+        assert_eq!(parse(&["--version"]).unwrap(), Action::Version);
+        assert!(matches!(
+            parse(&["--download"]).unwrap(),
+            Action::Download { .. }
+        ));
+        assert!(parse(&["--threads", "0", "a.png"]).is_err());
+        assert!(parse(&["--model-dir", "/a", "--cache-dir", "/b", "a.png"]).is_err());
+        assert!(parse(&["--download", "--model-dir", "/a"]).is_err());
+        assert!(parse(&["--download", "page.png"]).is_err());
+        assert!(parse(&["--download", "--line"]).is_err());
+        assert!(parse(&["--download", "--threads", "2"]).is_err());
+        assert!(parse(&[]).is_err());
+    }
+}

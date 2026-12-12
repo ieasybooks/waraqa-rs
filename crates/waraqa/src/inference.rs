@@ -1,0 +1,721 @@
+//! Synchronous CPU OCR inference for Arabic text lines and full book pages.
+
+use std::borrow::Cow;
+use std::ops::ControlFlow;
+use std::path::Path;
+
+use image::{DynamicImage, GrayImage};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::Tensor;
+use serde::{Deserialize, Serialize};
+
+use crate::bidi::logical_from_visual;
+use crate::error::{Error, Result};
+use crate::models::{LINES_FILE, Model};
+use crate::order::{Box2D, order_lines};
+use crate::preprocess::{
+    MIN_LINE_WIDTH, line_crop, normalize_contrast, prepare_line_crops, scale_to_height, to_gray,
+};
+use crate::runtime;
+use crate::text_lines::LineDetector;
+
+const DEFAULT_LINE_HEIGHT: usize = 64;
+const WIDTH_STRIDE: usize = 4;
+const DEFAULT_MAX_WIDTH: usize = 512 * WIDTH_STRIDE;
+const BATCH_PIXELS: usize = 64 * 1024;
+const PAD_RIGHT: usize = 16;
+
+/// Configuration options for a [`Waraqa`] CPU session.
+#[derive(Clone, Debug)]
+pub struct InferenceOptions {
+    /// CPU intra-op threads per session (must be `>= 1`; default `1`).
+    pub threads: usize,
+    /// Load the `DBNet` text-line detector (`lines.onnx`) required for full-page OCR.
+    pub load_line_detector: bool,
+    /// Detect and correct 90°/270° sideways pages during full-page OCR.
+    pub auto_orient: bool,
+}
+
+impl Default for InferenceOptions {
+    fn default() -> Self {
+        Self {
+            threads: 1,
+            load_line_detector: true,
+            auto_orient: true,
+        }
+    }
+}
+
+impl InferenceOptions {
+    fn validate(&self) -> Result<()> {
+        if self.threads == 0 || i32::try_from(self.threads).is_err() {
+            return Err(Error::InvalidInput(
+                "threads must be between 1 and 2147483647".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How [`Waraqa::recognize_line`] and [`Waraqa::recognize_lines`] crop input line images.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LineCrop {
+    /// Keep the input crop as-is with gentle contrast normalization only.
+    None,
+    /// Auto-crop margins around the main text line without splitting into multiple lines.
+    Single,
+    /// Auto-crop margins and split short multi-line snippets into individual lines.
+    #[default]
+    AutoSplit,
+}
+
+/// Output of reading a single text line (or cropped snippet).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recognition {
+    /// Text in logical Unicode reading order.
+    pub text: String,
+    /// Left-to-right visual string decoded from CTC before `BiDi` reconstruction.
+    pub visual: String,
+    /// Mean peak CTC probability across decoded characters (`0.0` when empty).
+    pub confidence: f32,
+}
+
+/// One detected and recognized text line on a page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LineResult {
+    /// Axis-aligned bounding box in oriented page pixels.
+    pub bounds: Box2D,
+    /// Logical Arabic/Unicode text.
+    pub text: String,
+    /// Visual left-to-right string.
+    pub visual: String,
+    /// Mean peak CTC confidence.
+    pub confidence: f32,
+}
+
+/// Full-page OCR output in Arabic RTL reading order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageResult {
+    /// Oriented page width in pixels.
+    pub width: u32,
+    /// Oriented page height in pixels.
+    pub height: u32,
+    /// Counter-clockwise rotation applied by auto-orientation (`0`, `90`, or `270`).
+    pub rotation: u16,
+    /// Recognized lines ordered in Arabic RTL reading order.
+    pub lines: Vec<LineResult>,
+}
+
+impl PageResult {
+    /// Join all non-empty lines in reading order with newlines.
+    pub fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| l.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Progress emitted after each recognized page during multi-page OCR.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PageProgress {
+    /// Number of pages completed so far.
+    pub completed: usize,
+    /// Total number of pages in this batch.
+    pub total: usize,
+}
+
+/// Reusable, synchronous CPU OCR engine holding the Waraqa reader and optional `DBNet` detector.
+pub struct Waraqa {
+    reader: Session,
+    lines: Option<LineDetector>,
+    alphabet: Vec<String>,
+    line_height: usize,
+    max_width: usize,
+    version: String,
+    auto_orient: bool,
+}
+
+impl Waraqa {
+    /// Load local ONNX files from `model_dir` without downloading, discovering ONNX Runtime
+    /// from `ORT_DYLIB_PATH`, beside the executable, or the platform loader.
+    pub fn load(model: Model, model_dir: &Path, options: &InferenceOptions) -> Result<Self> {
+        options.validate()?;
+        let env = runtime::environment(None)?;
+        Self::load_inner(model, model_dir, options, &env)
+    }
+
+    /// Load local ONNX files from `model_dir` using an explicit ONNX Runtime shared library path.
+    pub fn load_with_runtime(
+        model: Model,
+        model_dir: &Path,
+        runtime_path: &Path,
+        options: &InferenceOptions,
+    ) -> Result<Self> {
+        options.validate()?;
+        let env = runtime::environment(Some(runtime_path))?;
+        Self::load_inner(model, model_dir, options, &env)
+    }
+
+    /// Load local ONNX files using an existing process-wide [`ort::environment::Environment`].
+    ///
+    /// Use this when the host process also loads other `ort` crates (such as `tashkeel`).
+    pub fn load_with_environment(
+        model: Model,
+        model_dir: &Path,
+        options: &InferenceOptions,
+        environment: &Environment,
+    ) -> Result<Self> {
+        options.validate()?;
+        Self::load_inner(model, model_dir, options, environment)
+    }
+
+    fn load_inner(
+        model: Model,
+        model_dir: &Path,
+        options: &InferenceOptions,
+        environment: &Environment,
+    ) -> Result<Self> {
+        let reader_path = model_dir.join(model.reader_filename());
+        if !reader_path.is_file() {
+            return Err(Error::Model(format!(
+                "missing reader model file {}",
+                reader_path.display()
+            )));
+        }
+        let reader = runtime::build_session(environment, &reader_path, options.threads)?;
+
+        let meta = reader
+            .metadata()
+            .map_err(|e| Error::Inference(format!("reading model metadata: {e}")))?;
+        let alphabet_json = meta
+            .custom("alphabet")
+            .ok_or_else(|| Error::Model("reader model metadata lacks 'alphabet'".into()))?;
+        let alphabet: Vec<String> = serde_json::from_str(&alphabet_json)
+            .map_err(|e| Error::Model(format!("invalid 'alphabet' metadata: {e}")))?;
+        if alphabet.is_empty() {
+            return Err(Error::Model("reader model alphabet is empty".into()));
+        }
+        let version = meta
+            .custom("version")
+            .unwrap_or_else(|| model.as_str().to_owned());
+        let line_height = parse_meta_usize(meta.custom("line_height"), "line_height", 1)
+            .transpose()?
+            .unwrap_or(DEFAULT_LINE_HEIGHT);
+        let max_width = parse_meta_usize(meta.custom("max_width"), "max_width", MIN_LINE_WIDTH)
+            .transpose()?
+            .unwrap_or(DEFAULT_MAX_WIDTH);
+        drop(meta);
+
+        let lines = if options.load_line_detector {
+            Some(LineDetector::load(
+                environment,
+                &model_dir.join(LINES_FILE.name),
+                options.threads,
+            )?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            reader,
+            lines,
+            alphabet,
+            line_height,
+            max_width,
+            version,
+            auto_orient: options.auto_orient,
+        })
+    }
+
+    /// Model version tag embedded in the loaded ONNX reader checkpoint (e.g. `"v1"`).
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Trained input line height in pixels (typically `64`).
+    pub const fn line_height(&self) -> usize {
+        self.line_height
+    }
+
+    /// Read a single text-line image (or short multi-line snippet).
+    pub fn recognize_line(&mut self, image: &DynamicImage, crop: LineCrop) -> Result<Recognition> {
+        let mut results = self.recognize_lines(std::slice::from_ref(image), crop)?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Read a batch of text-line images with width-sorted dynamic batching.
+    pub fn recognize_lines(
+        &mut self,
+        images: &[DynamicImage],
+        crop: LineCrop,
+    ) -> Result<Vec<Recognition>> {
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(images.len());
+        let mut inputs: Vec<(usize, Vec<f32>)> = Vec::new();
+        for image in images {
+            let start = inputs.len();
+            if image.width() == 0 || image.height() == 0 {
+                groups.push(start..start);
+                continue;
+            }
+            let gray = to_gray(image);
+            let crops = match crop {
+                LineCrop::None => vec![normalize_contrast(&gray)],
+                LineCrop::Single => prepare_line_crops(&gray).finish_single(),
+                LineCrop::AutoSplit => {
+                    let prepared = prepare_line_crops(&gray);
+                    let detected = match (self.lines.as_mut(), prepared.detection_image()) {
+                        (Some(detector), Some(img)) => Some(detector.detect(img)?),
+                        _ => None,
+                    };
+                    prepared.finish_split(detected.as_deref())
+                }
+            };
+            for c in &crops {
+                inputs.push(scale_to_height(c, self.line_height, self.max_width));
+            }
+            groups.push(start..inputs.len());
+        }
+
+        let decoded = self.recognize_preprocessed(&inputs)?;
+        let mut out = Vec::with_capacity(groups.len());
+        for g in groups {
+            if g.len() == 1 {
+                out.push(decoded[g.start].clone());
+                continue;
+            }
+            let parts: Vec<&Recognition> =
+                decoded[g].iter().filter(|r| !r.text.is_empty()).collect();
+            if parts.is_empty() {
+                out.push(Recognition::default());
+            } else {
+                let text = parts
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let visual = parts
+                    .iter()
+                    .map(|r| r.visual.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let confidence =
+                    parts.iter().map(|r| r.confidence).sum::<f32>() / parts.len() as f32;
+                out.push(Recognition {
+                    text,
+                    visual,
+                    confidence,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Detect lines, resolve Arabic RTL reading order (including spreads & multi-column),
+    /// and recognize an entire scanned page.
+    pub fn recognize_page(&mut self, image: &DynamicImage) -> Result<PageResult> {
+        let gray = to_gray(image);
+        let (oriented, boxes, rotation) = if self.auto_orient {
+            self.auto_orient_page(&gray)?
+        } else {
+            let boxes = self.detect_page_lines(&gray)?;
+            (Cow::Borrowed(&gray), boxes, 0_u16)
+        };
+
+        let (w, h) = oriented.dimensions();
+        if boxes.is_empty() {
+            return Ok(PageResult {
+                width: w,
+                height: h,
+                rotation,
+                lines: Vec::new(),
+            });
+        }
+
+        let order = order_lines(&boxes, w as f32, h as f32);
+        let inputs = self.preprocess_boxes(&oriented, &boxes, &order);
+        let reads = self.recognize_preprocessed(&inputs)?;
+
+        let lines = order
+            .into_iter()
+            .zip(reads)
+            .map(|(idx, rec)| LineResult {
+                bounds: boxes[idx],
+                text: rec.text,
+                visual: rec.visual,
+                confidence: rec.confidence,
+            })
+            .collect();
+
+        Ok(PageResult {
+            width: w,
+            height: h,
+            rotation,
+            lines,
+        })
+    }
+
+    /// Recognize a sequence of pages, invoking `progress` after each page and stopping early
+    /// if the callback returns [`ControlFlow::Break`].
+    pub fn recognize_pages_with_progress(
+        &mut self,
+        pages: &[DynamicImage],
+        mut progress: impl FnMut(PageProgress) -> ControlFlow<()>,
+    ) -> Result<Vec<PageResult>> {
+        let total = pages.len();
+        let mut results = Vec::with_capacity(total);
+        for (idx, page) in pages.iter().enumerate() {
+            results.push(self.recognize_page(page)?);
+            if progress(PageProgress {
+                completed: idx + 1,
+                total,
+            })
+            .is_break()
+            {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    fn detect_page_lines(&mut self, gray: &GrayImage) -> Result<Vec<Box2D>> {
+        let Some(detector) = self.lines.as_mut() else {
+            return Err(Error::InvalidInput(
+                "full-page OCR requires load_line_detector = true (lines.onnx)".into(),
+            ));
+        };
+        detector.detect(gray)
+    }
+
+    fn preprocess_boxes(
+        &self,
+        img: &GrayImage,
+        all_boxes: &[Box2D],
+        indices: &[usize],
+    ) -> Vec<(usize, Vec<f32>)> {
+        indices
+            .iter()
+            .map(|&idx| {
+                let crop = line_crop(img, all_boxes[idx], all_boxes);
+                let norm = normalize_contrast(&crop);
+                scale_to_height(&norm, self.line_height, self.max_width)
+            })
+            .collect()
+    }
+
+    fn auto_orient_page<'a>(
+        &mut self,
+        gray: &'a GrayImage,
+    ) -> Result<(Cow<'a, GrayImage>, Vec<Box2D>, u16)> {
+        let boxes = self.detect_page_lines(gray)?;
+        let mut ratios: Vec<f32> = boxes.iter().map(|b| b.aspect_ratio()).collect();
+        let tall_vertical = boxes
+            .iter()
+            .any(|b| b.height() >= 120.0 && b.aspect_ratio() < 0.25);
+        ratios.sort_by(f32::total_cmp);
+        let median_ratio = ratios.get(ratios.len() / 2).copied();
+        let ink_share = gray.as_raw().iter().filter(|&&v| v < 200).count() as f32
+            / gray.as_raw().len().max(1) as f32;
+        let suspicious = tall_vertical
+            || median_ratio.is_some_and(|m| m < 0.85)
+            || (boxes.len() <= 2 && ink_share > 0.015);
+        if !suspicious {
+            return Ok((Cow::Borrowed(gray), boxes, 0));
+        }
+
+        let base_score = self.probe_orientation(gray, &boxes)?;
+        let mut best_gray: Cow<'a, GrayImage> = Cow::Borrowed(gray);
+        let mut best_boxes = boxes;
+        let mut best_angle = 0_u16;
+        let mut best_score = base_score;
+
+        // `image::imageops::rotate270` is 90° CCW (`PIL.Image.ROTATE_90`) and `rotate90` is 270° CCW.
+        for angle in [90_u16, 270_u16] {
+            let rot = if angle == 90 {
+                image::imageops::rotate270(gray)
+            } else {
+                image::imageops::rotate90(gray)
+            };
+            let rb = self.detect_page_lines(&rot)?;
+            let sc = self.probe_orientation(&rot, &rb)?;
+            if sc >= 6.0 && sc > best_score && (base_score == 0.0 || sc > 1.5 * base_score) {
+                best_gray = Cow::Owned(rot);
+                best_boxes = rb;
+                best_angle = angle;
+                best_score = sc;
+            }
+        }
+        Ok((best_gray, best_boxes, best_angle))
+    }
+
+    fn probe_orientation(&mut self, img: &GrayImage, boxes: &[Box2D]) -> Result<f32> {
+        let mut horiz: Vec<usize> = boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (b.aspect_ratio() >= 1.2).then_some(i))
+            .collect();
+        if horiz.is_empty() {
+            return Ok(0.0);
+        }
+        horiz.sort_by(|&a, &b| boxes[b].width().total_cmp(&boxes[a].width()));
+        horiz.truncate(5);
+        let inputs = self.preprocess_boxes(img, boxes, &horiz);
+        let reads = self.recognize_preprocessed(&inputs)?;
+        Ok(reads
+            .iter()
+            .map(|r| r.text.trim().chars().count() as f32 * r.confidence)
+            .sum())
+    }
+
+    fn recognize_preprocessed(&mut self, inputs: &[(usize, Vec<f32>)]) -> Result<Vec<Recognition>> {
+        let mut results = vec![Recognition::default(); inputs.len()];
+        if inputs.is_empty() {
+            return Ok(results);
+        }
+
+        let mut order: Vec<usize> = (0..inputs.len()).collect();
+        order.sort_by_key(|&i| inputs[i].0);
+
+        let mut start = 0;
+        while start < order.len() {
+            let mut end = start + 1;
+            while end < order.len() && (end - start + 1) * inputs[order[end]].0 <= BATCH_PIXELS {
+                end += 1;
+            }
+            let batch = &order[start..end];
+            self.run_batch(batch, inputs, &mut results)?;
+            start = end;
+        }
+        Ok(results)
+    }
+
+    fn run_batch(
+        &mut self,
+        batch: &[usize],
+        inputs: &[(usize, Vec<f32>)],
+        results: &mut [Recognition],
+    ) -> Result<()> {
+        let bsz = batch.len();
+        let max_w = batch
+            .iter()
+            .map(|&i| inputs[i].0)
+            .max()
+            .unwrap_or(MIN_LINE_WIDTH);
+        let width = round_up(max_w + PAD_RIGHT, WIDTH_STRIDE);
+        let h = self.line_height;
+        let mut x_buf = vec![0.0_f32; bsz * h * width];
+        let mut widths = Vec::with_capacity(bsz);
+
+        for (row, &idx) in batch.iter().enumerate() {
+            let (w, ref ink) = inputs[idx];
+            widths.push(w as i64);
+            let row_offset = row * h * width;
+            for y in 0..h {
+                let dst = row_offset + y * width;
+                let src = y * w;
+                x_buf[dst..dst + w].copy_from_slice(&ink[src..src + w]);
+            }
+        }
+
+        let img_tensor = Tensor::from_array(([bsz, 1, h, width], x_buf))
+            .map_err(|e| Error::Inference(e.to_string()))?;
+        let w_tensor =
+            Tensor::from_array(([bsz], widths)).map_err(|e| Error::Inference(e.to_string()))?;
+
+        let outputs = self
+            .reader
+            .run(ort::inputs!["image" => &img_tensor, "widths" => &w_tensor])
+            .map_err(|e| Error::Inference(e.to_string()))?;
+
+        if outputs.len() < 2 {
+            return Err(Error::Inference(format!(
+                "expected at least 2 reader outputs, got {}",
+                outputs.len()
+            )));
+        }
+        let (lp_shape, logprobs) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| Error::Inference(e.to_string()))?;
+        let (_, lengths) = outputs[1]
+            .try_extract_tensor::<i64>()
+            .map_err(|e| Error::Inference(e.to_string()))?;
+
+        if lp_shape.len() != 3 || lp_shape[0] != bsz as i64 || lp_shape[1] < 0 || lp_shape[2] < 0 {
+            return Err(Error::Inference(format!(
+                "unexpected reader logprobs shape: {lp_shape:?}"
+            )));
+        }
+        if lengths.len() != bsz {
+            return Err(Error::Inference(format!(
+                "unexpected reader lengths count {}; expected {bsz}",
+                lengths.len()
+            )));
+        }
+        let steps = lp_shape[1] as usize;
+        let classes = lp_shape[2] as usize;
+        if bsz.checked_mul(steps).and_then(|n| n.checked_mul(classes)) != Some(logprobs.len()) {
+            return Err(Error::Inference(
+                "reader logprobs tensor length mismatch".into(),
+            ));
+        }
+        if classes != self.alphabet.len() + 1 {
+            return Err(Error::Inference(format!(
+                "reader class count {classes} does not match alphabet size {}",
+                self.alphabet.len() + 1
+            )));
+        }
+
+        for (row, &idx) in batch.iter().enumerate() {
+            let len = (lengths[row].max(0) as usize).min(steps);
+            let row_slice = &logprobs[row * steps * classes..(row + 1) * steps * classes];
+            let (visual_raw, confs) = ctc_decode(&self.alphabet, row_slice, len, classes);
+            let visual = visual_raw.trim().to_owned();
+            let text = logical_from_visual(&visual).trim().to_owned();
+            let confidence = if confs.is_empty() {
+                0.0
+            } else {
+                confs.iter().sum::<f32>() / confs.len() as f32
+            };
+            results[idx] = Recognition {
+                text,
+                visual,
+                confidence,
+            };
+        }
+        Ok(())
+    }
+}
+
+fn parse_meta_usize(raw: Option<String>, key: &str, min: usize) -> Option<Result<usize>> {
+    raw.map(|value| {
+        let parsed = value
+            .parse::<usize>()
+            .map_err(|_| Error::Model(format!("invalid '{key}' metadata: {value:?}")))?;
+        if parsed < min {
+            return Err(Error::Model(format!(
+                "metadata '{key}' must be at least {min}, got {parsed}"
+            )));
+        }
+        Ok(parsed)
+    })
+}
+
+fn ctc_decode(
+    alphabet: &[String],
+    logprobs: &[f32],
+    len: usize,
+    classes: usize,
+) -> (String, Vec<f32>) {
+    let mut out = String::new();
+    let mut confs: Vec<f32> = Vec::new();
+    let mut prev = 0_usize;
+    for t in 0..len {
+        let frame = &logprobs[t * classes..(t + 1) * classes];
+        let mut best_k = 0_usize;
+        let mut best_v = frame[0];
+        for (k, &v) in frame.iter().enumerate().skip(1) {
+            if v > best_v {
+                best_v = v;
+                best_k = k;
+            }
+        }
+        let prob = best_v.exp();
+        if best_k != 0 && best_k != prev {
+            if let Some(ch) = alphabet.get(best_k - 1) {
+                out.push_str(ch);
+                confs.push(prob);
+            }
+        } else if best_k != 0
+            && let Some(last) = confs.last_mut()
+        {
+            *last = last.max(prob);
+        }
+        prev = best_k;
+    }
+    (out, confs)
+}
+
+const fn round_up(n: usize, multiple: usize) -> usize {
+    n.div_ceil(multiple) * multiple
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctc_decode_collapses_repeats_keeps_peak_confidence_and_splits_on_blank() {
+        let alphabet: Vec<String> = ["ا", "ب"].into_iter().map(str::to_owned).collect();
+        let classes = 3; // 0 = blank, 1 = ا, 2 = ب
+        // Frames: ا(0.5), ا(0.9), blank, ا(0.8), ب(0.7) -> "ااب" with peak confs [0.9, 0.8, 0.7]
+        let probs = [
+            [0.1_f32, 0.5, 0.1],
+            [0.1, 0.9, 0.1],
+            [0.95, 0.02, 0.02],
+            [0.05, 0.8, 0.05],
+            [0.05, 0.05, 0.7],
+        ];
+        let logprobs: Vec<f32> = probs.iter().flatten().map(|p| p.ln()).collect();
+        let (text, confs) = ctc_decode(&alphabet, &logprobs, probs.len(), classes);
+        assert_eq!(text, "ااب");
+        assert_eq!(confs.len(), 3);
+        assert!((confs[0] - 0.9).abs() < 1e-5);
+        assert!((confs[1] - 0.8).abs() < 1e-5);
+        assert!((confs[2] - 0.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn load_rejects_zero_threads_and_missing_runtime_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero_threads = InferenceOptions {
+            threads: 0,
+            ..InferenceOptions::default()
+        };
+        assert!(matches!(
+            Waraqa::load(Model::V1, dir.path(), &zero_threads),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Waraqa::load_with_runtime(
+                Model::V1,
+                dir.path(),
+                &dir.path().join("missing.so"),
+                &InferenceOptions::default(),
+            ),
+            Err(Error::Inference(_))
+        ));
+    }
+
+    #[test]
+    fn page_result_text_skips_blank_lines_and_trims() {
+        let page = PageResult {
+            width: 100,
+            height: 100,
+            rotation: 0,
+            lines: vec![
+                LineResult {
+                    bounds: Box2D::new(0.0, 0.0, 10.0, 10.0),
+                    text: "  السطر الأول  ".into(),
+                    visual: String::new(),
+                    confidence: 0.9,
+                },
+                LineResult {
+                    bounds: Box2D::new(0.0, 10.0, 10.0, 20.0),
+                    text: "   ".into(),
+                    visual: String::new(),
+                    confidence: 0.0,
+                },
+                LineResult {
+                    bounds: Box2D::new(0.0, 20.0, 10.0, 30.0),
+                    text: "السطر الثاني".into(),
+                    visual: String::new(),
+                    confidence: 0.9,
+                },
+            ],
+        };
+        assert_eq!(page.text(), "السطر الأول\nالسطر الثاني");
+    }
+}
