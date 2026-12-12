@@ -64,21 +64,7 @@ impl LineDetector {
             return self.detect_single(gray);
         }
 
-        let padded = pad_replicate(gray, MARGIN);
-        let scale = (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM);
-        let (big, scale_x, scale_y) = if scale > 1.0 {
-            let bw = ((padded.width() as f32 * scale).round() as u32).max(1);
-            let bh = ((padded.height() as f32 * scale).round() as u32).max(1);
-            let sx = bw as f32 / padded.width() as f32;
-            let sy = bh as f32 / padded.height() as f32;
-            (
-                image::imageops::resize(&padded, bw, bh, FilterType::CatmullRom),
-                sx,
-                sy,
-            )
-        } else {
-            (padded, 1.0, 1.0)
-        };
+        let (big, scale_x, scale_y) = prepare_small_image(gray);
         let detected = self.detect_single(&big)?;
         Ok(unscale_small_boxes(
             detected, scale_x, scale_y, width, height,
@@ -113,6 +99,24 @@ impl LineDetector {
             ));
         }
         Ok(boxes_from_prob_map(prob, pw, ph, width, height))
+    }
+}
+
+fn prepare_small_image(gray: &GrayImage) -> (GrayImage, f32, f32) {
+    let padded = pad_replicate(gray, MARGIN);
+    let scale = (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM);
+    if scale > 1.0 {
+        let bw = ((padded.width() as f32 * scale).round() as u32).max(1);
+        let bh = ((padded.height() as f32 * scale).round() as u32).max(1);
+        let sx = bw as f32 / padded.width() as f32;
+        let sy = bh as f32 / padded.height() as f32;
+        (
+            image::imageops::resize(&padded, bw, bh, FilterType::CatmullRom),
+            sx,
+            sy,
+        )
+    } else {
+        (padded, 1.0, 1.0)
     }
 }
 
@@ -465,15 +469,41 @@ mod tests {
 
     #[test]
     fn small_height_unscale_keeps_exact_coordinates_when_padded_exceeds_small() {
-        // For height=155, padded height is 171 > SMALL (160) so scale clamps to 1.0 (no resize).
+        // For height=155, padded height is 171 > SMALL (160) so prepare_small_image clamps to 1.0.
+        let near_threshold = GrayImage::new(900, 155);
+        let (big, sx, sy) = prepare_small_image(&near_threshold);
+        assert_eq!(
+            (big.width(), big.height()),
+            (900 + 2 * MARGIN as u32, 155 + 2 * MARGIN as u32)
+        );
+        assert!((sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6);
         let detected = vec![Box2D::new(
             10.0 + MARGIN as f32,
             20.0 + MARGIN as f32,
             850.0 + MARGIN as f32,
             60.0 + MARGIN as f32,
         )];
-        let unscaled = unscale_small_boxes(detected, 1.0, 1.0, 900, 155);
-        assert_eq!(unscaled, vec![Box2D::new(10.0, 20.0, 850.0, 60.0)]);
+        assert_eq!(
+            unscale_small_boxes(detected, sx, sy, 900, 155),
+            vec![Box2D::new(10.0, 20.0, 850.0, 60.0)]
+        );
+
+        // For height=50, prepare_small_image zooms up and unscaling round-trips back accurately.
+        let short = GrayImage::new(300, 50);
+        let (zoomed, zsx, zsy) = prepare_small_image(&short);
+        assert!(zoomed.height() >= SMALL as u32 && zsx > 2.0 && zsy > 2.0);
+        let scaled_box = Box2D::new(
+            (15.0 + MARGIN as f32) * zsx,
+            (10.0 + MARGIN as f32) * zsy,
+            (280.0 + MARGIN as f32) * zsx,
+            (40.0 + MARGIN as f32) * zsy,
+        );
+        let round_tripped = unscale_small_boxes(vec![scaled_box], zsx, zsy, 300, 50);
+        assert_eq!(round_tripped.len(), 1);
+        assert!((round_tripped[0].x0 - 15.0).abs() < 1e-3);
+        assert!((round_tripped[0].y0 - 10.0).abs() < 1e-3);
+        assert!((round_tripped[0].x1 - 280.0).abs() < 1e-3);
+        assert!((round_tripped[0].y1 - 40.0).abs() < 1e-3);
     }
 
     #[test]
