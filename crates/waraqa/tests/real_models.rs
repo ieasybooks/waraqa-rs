@@ -63,6 +63,24 @@ fn recognizes_real_arabic_page_and_handles_blank_and_cancellation() {
         .expect("blank line probe");
     assert_eq!(blank_line.text, "");
 
+    let empty = DynamicImage::ImageLuma8(GrayImage::new(0, 64));
+    assert_eq!(
+        ocr.recognize_line(&empty, LineCrop::AutoSplit)
+            .expect("empty image line OCR")
+            .text,
+        ""
+    );
+
+    // Sideways 90° CW page must be auto-oriented back (rotation == 90° CCW) and read cleanly.
+    let sideways = sample.rotate90();
+    let oriented = ocr.recognize_page(&sideways).expect("auto-orient OCR");
+    assert_eq!(oriented.rotation, 90);
+    assert!(
+        strip_tashkeel(&oriented.text()).contains("اللغة العربية"),
+        "sideways OCR failed: {:?}",
+        oriented.text()
+    );
+
     let pages = vec![blank.clone(), blank.clone(), blank];
     let mut seen = 0;
     let partial = ocr

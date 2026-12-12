@@ -2,16 +2,12 @@
 
 use std::collections::VecDeque;
 
-use image::{DynamicImage, GrayImage, imageops::FilterType};
+use image::{DynamicImage, GrayImage, Luma, imageops::FilterType};
 
 use crate::order::Box2D;
 
-/// Default trained line height in pixels (fallback if model metadata omits `line_height`).
-pub(crate) const DEFAULT_LINE_HEIGHT: usize = 64;
-/// Horizontal downsampling stride of the SVTR reader (widths are padded to multiples of this).
-pub(crate) const WIDTH_STRIDE: usize = 4;
-/// Default maximum line width in pixels (512 CTC steps at `WIDTH_STRIDE`).
-pub(crate) const DEFAULT_MAX_WIDTH: usize = 512 * WIDTH_STRIDE;
+/// Minimum pixel width for a scaled text-line tensor fed into the SVTR reader.
+pub(crate) const MIN_LINE_WIDTH: usize = 8;
 
 const LOW_CONTRAST: f32 = 25.0;
 const UNEVEN: f32 = 40.0;
@@ -72,7 +68,21 @@ fn hist_nth(hist: &[usize; 256], mut target: usize) -> u8 {
 }
 
 pub(crate) fn normalize_contrast(gray: &GrayImage) -> GrayImage {
-    normalize_pair(gray).1
+    let (w, h) = gray.dimensions();
+    if w.min(h) < 4 {
+        return gray.clone();
+    }
+    let mut base = prepare_base(gray);
+    if w.min(h) >= 8 {
+        let paper = estimate_paper(&base);
+        let p_lo = percentile_u8(paper.as_raw(), 5.0);
+        let p_hi = percentile_u8(paper.as_raw(), 95.0);
+        if p_hi - p_lo > UNEVEN {
+            flatten_in_place(&mut base, &paper);
+        }
+    }
+    stretch_gentle(&mut base);
+    base
 }
 
 /// Returns `(strong, gentle)` normalized grayscale images while computing illumination once.
@@ -81,22 +91,14 @@ fn normalize_pair(gray: &GrayImage) -> (GrayImage, GrayImage) {
     if w.min(h) < 4 {
         return (gray.clone(), gray.clone());
     }
-    let mut base = gray.clone();
-    if is_dark(&base) {
-        for p in base.as_mut() {
-            *p = 255 - *p;
-        }
-    }
+    let base = prepare_base(gray);
 
     let (mut strong, mut gentle) = if w.min(h) >= 8 {
         let paper = estimate_paper(&base);
         let p_lo = percentile_u8(paper.as_raw(), 5.0);
         let p_hi = percentile_u8(paper.as_raw(), 95.0);
         let mut flattened = base.clone();
-        for (dst, &bg) in flattened.as_mut().iter_mut().zip(paper.as_raw()) {
-            let denom = f32::from(bg.max(1));
-            *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
-        }
+        flatten_in_place(&mut flattened, &paper);
         let gentle = if p_hi - p_lo > UNEVEN {
             flattened.clone()
         } else {
@@ -110,14 +112,34 @@ fn normalize_pair(gray: &GrayImage) -> (GrayImage, GrayImage) {
     let s_lo = percentile_u8(strong.as_raw(), 1.0);
     let s_hi = percentile_u8(strong.as_raw(), 99.0);
     stretch_in_place(&mut strong, s_lo, s_hi);
-
-    let g_lo = percentile_u8(gentle.as_raw(), 1.0);
-    let g_hi = percentile_u8(gentle.as_raw(), 99.0);
-    if g_hi - g_lo < FAINT {
-        stretch_in_place(&mut gentle, g_lo, g_hi);
-    }
+    stretch_gentle(&mut gentle);
 
     (strong, gentle)
+}
+
+fn prepare_base(gray: &GrayImage) -> GrayImage {
+    let mut base = gray.clone();
+    if is_dark(&base) {
+        for p in base.as_mut() {
+            *p = 255 - *p;
+        }
+    }
+    base
+}
+
+fn flatten_in_place(img: &mut GrayImage, paper: &GrayImage) {
+    for (dst, &bg) in img.as_mut().iter_mut().zip(paper.as_raw()) {
+        let denom = f32::from(bg.max(1));
+        *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn stretch_gentle(gray: &mut GrayImage) {
+    let lo = percentile_u8(gray.as_raw(), 1.0);
+    let hi = percentile_u8(gray.as_raw(), 99.0);
+    if hi - lo < FAINT {
+        stretch_in_place(gray, lo, hi);
+    }
 }
 
 fn is_dark(gray: &GrayImage) -> bool {
@@ -277,8 +299,12 @@ pub(crate) fn scale_to_height(
     max_width: usize,
 ) -> (usize, Vec<f32>) {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
-    let new_w =
-        ((w as f64 * line_height as f64 / h.max(1) as f64).round() as usize).clamp(8, max_width);
+    let max_width = max_width.max(MIN_LINE_WIDTH);
+    if w == 0 || h == 0 || line_height == 0 {
+        return (MIN_LINE_WIDTH, vec![0.0_f32; line_height * MIN_LINE_WIDTH]);
+    }
+    let new_w = ((w as f64 * line_height as f64 / h as f64).round() as usize)
+        .clamp(MIN_LINE_WIDTH, max_width);
     let resized = if h < line_height {
         image::imageops::resize(
             gray,
@@ -300,6 +326,9 @@ pub(crate) fn scale_to_height(
 /// Exact area-averaged downsampler (equivalent to `cv2.INTER_AREA`) preserving thin Arabic strokes.
 fn resize_area_gray(src: &GrayImage, dst_w: usize, dst_h: usize) -> GrayImage {
     let (src_w, src_h) = (src.width() as usize, src.height() as usize);
+    if src_w == 0 || src_h == 0 {
+        return GrayImage::from_pixel(dst_w as u32, dst_h as u32, Luma([255]));
+    }
     if src_w == dst_w && src_h == dst_h {
         return src.clone();
     }
@@ -504,67 +533,86 @@ impl PreparedLine {
         }
     }
 
-    pub(crate) fn finish(self, split: bool, detected_boxes: Option<&[Box2D]>) -> Vec<GrayImage> {
-        let Self::Masked {
-            read,
-            width,
-            height,
+    pub(crate) fn finish_single(self) -> Vec<GrayImage> {
+        match self {
+            Self::Passthrough(read) => vec![read],
+            Self::Masked {
+                read,
+                height,
+                ink,
+                soft,
+                bands,
+                ..
+            } => {
+                let Some(&best) = bands.iter().max_by_key(|&&(a, b)| b.saturating_sub(a)) else {
+                    return vec![read];
+                };
+                crop_bands(read, &ink, &soft, height, &[best])
+            }
+        }
+    }
+
+    pub(crate) fn finish_split(self, detected_boxes: Option<&[Box2D]>) -> Vec<GrayImage> {
+        match self {
+            Self::Passthrough(read) => vec![read],
+            Self::Masked {
+                read,
+                width,
+                height,
+                ink,
+                soft,
+                mut bands,
+                ..
+            } => {
+                if let Some(boxes) = detected_boxes {
+                    let rows = finder_rows(boxes, &ink, width, height);
+                    if rows.len() > bands.len()
+                        && ink_in_boxes(boxes, &ink, width, height) >= FINDER_INK
+                    {
+                        bands = rows;
+                    }
+                }
+                if bands.is_empty() {
+                    return vec![read];
+                }
+                crop_bands(read, &ink, &soft, height, &bands)
+            }
+        }
+    }
+}
+
+fn crop_bands(
+    read: GrayImage,
+    ink: &[bool],
+    soft: &[bool],
+    height: usize,
+    bands: &[(usize, usize)],
+) -> Vec<GrayImage> {
+    let mut crops = Vec::with_capacity(bands.len());
+    for (i, &(top, bottom)) in bands.iter().enumerate() {
+        let up = if i > 0 {
+            usize::midpoint(bands[i - 1].1, top)
+        } else {
+            0
+        };
+        let down = if i + 1 < bands.len() {
+            usize::midpoint(bottom, bands[i + 1].0)
+        } else {
+            height
+        };
+        if let Some(crop) = crop_band(
+            &read,
             ink,
             soft,
-            mut bands,
-            ..
-        } = self
-        else {
-            let Self::Passthrough(read) = self else {
-                unreachable!()
-            };
-            return vec![read];
-        };
-
-        if split && let Some(boxes) = detected_boxes {
-            let rows = finder_rows(boxes, &ink, width, height);
-            if rows.len() > bands.len() && ink_in_boxes(boxes, &ink, width, height) >= FINDER_INK {
-                bands = rows;
-            }
+            (top, bottom),
+            (up, down),
+            i == 0,
+            i + 1 == bands.len(),
+        ) {
+            crops.push(crop);
         }
-        if bands.is_empty() {
-            return vec![read];
-        }
-        if !split || bands.len() == 1 {
-            let best = *bands
-                .iter()
-                .max_by_key(|&&(a, b)| b.saturating_sub(a))
-                .expect("non-empty bands");
-            bands = vec![best];
-        }
-
-        let mut crops = Vec::with_capacity(bands.len());
-        for (i, &(top, bottom)) in bands.iter().enumerate() {
-            let up = if i > 0 {
-                usize::midpoint(bands[i - 1].1, top)
-            } else {
-                0
-            };
-            let down = if i + 1 < bands.len() {
-                usize::midpoint(bottom, bands[i + 1].0)
-            } else {
-                height
-            };
-            if let Some(crop) = crop_band(
-                &read,
-                &ink,
-                &soft,
-                (top, bottom),
-                (up, down),
-                i == 0,
-                i + 1 == bands.len(),
-            ) {
-                crops.push(crop);
-            }
-        }
-
-        if crops.is_empty() { vec![read] } else { crops }
     }
+    if crops.is_empty() { vec![read] } else { crops }
 }
 
 fn crop_band(
@@ -982,7 +1030,72 @@ mod tests {
                 gray.put_pixel(x, y, Luma([10]));
             }
         }
-        assert_eq!(prepare_line_crops(&gray).finish(true, None).len(), 2);
-        assert_eq!(prepare_line_crops(&gray).finish(false, None).len(), 1);
+        assert_eq!(prepare_line_crops(&gray).finish_split(None).len(), 2);
+        assert_eq!(prepare_line_crops(&gray).finish_single().len(), 1);
+    }
+
+    #[test]
+    fn normalize_contrast_matches_gentle_branch_of_normalize_pair() {
+        let mut uneven = GrayImage::new(160, 48);
+        for y in 0..48 {
+            for x in 0..160 {
+                let bg = (120 + x * 120 / 160) as u8;
+                let px = if (18..30).contains(&y) && (20..140).contains(&x) {
+                    20
+                } else {
+                    bg
+                };
+                uneven.put_pixel(x, y, Luma([px]));
+            }
+        }
+        let even = GrayImage::from_pixel(160, 48, Luma([240]));
+        assert_eq!(normalize_contrast(&uneven), normalize_pair(&uneven).1);
+        assert_eq!(normalize_contrast(&even), normalize_pair(&even).1);
+    }
+
+    #[test]
+    fn scale_to_height_handles_upscale_downscale_clamping_and_empty_images() {
+        let tall = GrayImage::from_pixel(256, 128, Luma([255]));
+        let (w_down, ink_down) = scale_to_height(&tall, 64, 2048);
+        assert_eq!(w_down, 128);
+        assert_eq!(ink_down.len(), 64 * 128);
+        assert!(ink_down.iter().all(|&v| v == 0.0));
+
+        let short = GrayImage::from_pixel(10, 32, Luma([0]));
+        let (w_up, ink_up) = scale_to_height(&short, 64, 2048);
+        assert_eq!(w_up, 20);
+        assert!(ink_up.iter().all(|&v| (v - 1.0).abs() < 1e-4));
+
+        let narrow = GrayImage::from_pixel(1, 64, Luma([255]));
+        assert_eq!(scale_to_height(&narrow, 64, 2048).0, MIN_LINE_WIDTH);
+        let wide = GrayImage::from_pixel(4000, 64, Luma([255]));
+        assert_eq!(scale_to_height(&wide, 64, 512).0, 512);
+
+        let empty = GrayImage::new(0, 64);
+        let (w_empty, ink_empty) = scale_to_height(&empty, 64, 2048);
+        assert_eq!(w_empty, MIN_LINE_WIDTH);
+        assert!(ink_empty.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn finder_rows_and_ink_in_boxes_split_touching_detected_rows() {
+        let (w, h) = (200, 100);
+        let mut ink = vec![false; w * h];
+        for y in 15..35 {
+            for x in 20..180 {
+                ink[y * w + x] = true;
+            }
+        }
+        for y in 60..80 {
+            for x in 20..180 {
+                ink[y * w + x] = true;
+            }
+        }
+        let boxes = [
+            Box2D::new(20.0, 15.0, 180.0, 35.0),
+            Box2D::new(20.0, 60.0, 180.0, 80.0),
+        ];
+        assert!(ink_in_boxes(&boxes, &ink, w, h) > 0.99);
+        assert_eq!(finder_rows(&boxes, &ink, w, h), vec![(15, 35), (60, 80)]);
     }
 }

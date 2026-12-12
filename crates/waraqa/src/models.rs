@@ -320,4 +320,38 @@ mod tests {
         assert!(verify(Model::V1, dir.path()).is_err());
         assert!(verify_reader(Model::V1, dir.path()).is_err());
     }
+
+    #[test]
+    fn model_from_str_parses_known_variants_and_rejects_unknown() {
+        assert_eq!("v1".parse::<Model>().unwrap(), Model::V1);
+        assert_eq!("v1-int8".parse::<Model>().unwrap(), Model::V1Int8);
+        assert!("v2".parse::<Model>().is_err());
+    }
+
+    #[cfg(feature = "download")]
+    #[test]
+    fn ensure_refuses_corrupt_existing_cache_without_deleting_files() {
+        let cache = tempfile::tempdir().unwrap();
+        let target = model_dir(Model::V1, cache.path());
+        std::fs::create_dir_all(&target).unwrap();
+        let corrupt = target.join(Model::V1.reader_filename());
+        std::fs::write(&corrupt, b"corrupt").unwrap();
+        assert!(ensure(Model::V1, cache.path()).is_err());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), b"corrupt");
+    }
+
+    #[test]
+    fn check_stream_enforces_byte_limit() {
+        let expected = ModelFile {
+            name: "sample.onnx",
+            url: "https://example.invalid/sample.onnx",
+            bytes: 3,
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        };
+        let mut cursor = std::io::Cursor::new(b"hello".as_slice());
+        let err = check_stream(&mut cursor, &mut std::io::sink(), &expected, "sample.onnx")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeded expected size"), "{err}");
+    }
 }

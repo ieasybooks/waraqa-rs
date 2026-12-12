@@ -34,7 +34,7 @@ impl Box2D {
         Some(Self { x0, y0, x1, y1 })
     }
 
-    pub(crate) fn union_all(boxes: impl IntoIterator<Item = Self>) -> Option<Self> {
+    fn union_all(boxes: impl IntoIterator<Item = Self>) -> Option<Self> {
         let mut iter = boxes.into_iter();
         let mut acc = iter.next()?;
         for b in iter {
@@ -290,21 +290,22 @@ mod tests {
 
     #[test]
     fn portrait_two_column_with_spanning_headings_keeps_rtl_order() {
+        // Provided in scrambled left-to-right / bottom-to-top order to catch no-op regressions.
         let boxes = vec![
-            Box2D::new(150.0, 80.0, 850.0, 130.0),
-            Box2D::new(540.0, 180.0, 900.0, 215.0),
-            Box2D::new(540.0, 235.0, 900.0, 270.0),
-            Box2D::new(100.0, 180.0, 460.0, 215.0),
-            Box2D::new(100.0, 235.0, 460.0, 270.0),
-            Box2D::new(150.0, 340.0, 850.0, 390.0),
-            Box2D::new(540.0, 440.0, 900.0, 475.0),
-            Box2D::new(540.0, 495.0, 900.0, 530.0),
-            Box2D::new(100.0, 440.0, 460.0, 475.0),
-            Box2D::new(100.0, 495.0, 460.0, 530.0),
+            Box2D::new(100.0, 235.0, 460.0, 270.0), // 0: section 1, left col line 2
+            Box2D::new(540.0, 495.0, 900.0, 530.0), // 1: section 2, right col line 2
+            Box2D::new(150.0, 80.0, 850.0, 130.0),  // 2: top spanning heading
+            Box2D::new(100.0, 440.0, 460.0, 475.0), // 3: section 2, left col line 1
+            Box2D::new(540.0, 180.0, 900.0, 215.0), // 4: section 1, right col line 1
+            Box2D::new(150.0, 340.0, 850.0, 390.0), // 5: middle spanning heading
+            Box2D::new(100.0, 180.0, 460.0, 215.0), // 6: section 1, left col line 1
+            Box2D::new(540.0, 235.0, 900.0, 270.0), // 7: section 1, right col line 2
+            Box2D::new(100.0, 495.0, 460.0, 530.0), // 8: section 2, left col line 2
+            Box2D::new(540.0, 440.0, 900.0, 475.0), // 9: section 2, right col line 1
         ];
         assert_eq!(
             order_lines(&boxes, 1000.0, 1400.0),
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![2, 4, 7, 6, 0, 5, 9, 1, 3, 8]
         );
     }
 

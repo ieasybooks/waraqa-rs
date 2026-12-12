@@ -38,7 +38,7 @@ struct RunArgs {
 #[derive(Debug, PartialEq, Eq)]
 enum ModelSource {
     LocalDir(PathBuf),
-    Cache(PathBuf),
+    Cache(Option<PathBuf>),
 }
 
 fn default_cache_root() -> PathBuf {
@@ -68,7 +68,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
     let mut model_dir: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut runtime_path: Option<PathBuf> = None;
-    let mut threads = InferenceOptions::default().threads;
+    let mut threads: Option<usize> = None;
     let mut line_mode = false;
     let mut json = false;
     let mut download_only = false;
@@ -108,10 +108,11 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
             }
             "--threads" => {
                 let val = it.next().context("--threads requires a positive integer")?;
-                threads = val.parse().context("invalid --threads")?;
-                if threads == 0 {
+                let parsed: usize = val.parse().context("invalid --threads")?;
+                if parsed == 0 {
                     bail!("--threads must be at least 1");
                 }
+                threads = Some(parsed);
             }
             "--line" => line_mode = true,
             "--json" => json = true,
@@ -129,6 +130,15 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
         if model_dir.is_some() {
             bail!("--download cannot be used with --model-dir");
         }
+        if !inputs.is_empty()
+            || line_mode
+            || json
+            || !auto_orient
+            || runtime_path.is_some()
+            || threads.is_some()
+        {
+            bail!("--download cannot be combined with image paths or OCR options");
+        }
         return Ok(Action::Download { model, cache_dir });
     }
     if inputs.is_empty() {
@@ -140,7 +150,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
 
     let source = match model_dir {
         Some(dir) => ModelSource::LocalDir(dir),
-        None => ModelSource::Cache(cache_dir.unwrap_or_else(default_cache_root)),
+        None => ModelSource::Cache(cache_dir),
     };
     let mode = if line_mode {
         Mode::Line
@@ -152,7 +162,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
         model,
         source,
         runtime_path,
-        threads,
+        threads: threads.unwrap_or_else(|| InferenceOptions::default().threads),
         mode,
         json,
     }))
@@ -189,8 +199,11 @@ fn run() -> anyhow::Result<()> {
             .with_context(|| format!("verifying models in {}", dir.display()))?;
             dir
         }
-        ModelSource::Cache(cache) => models::ensure(args.model, &cache)
-            .with_context(|| format!("ensuring {} models in {}", args.model, cache.display()))?,
+        ModelSource::Cache(cache_dir) => {
+            let cache = cache_dir.unwrap_or_else(default_cache_root);
+            models::ensure(args.model, &cache)
+                .with_context(|| format!("ensuring {} models in {}", args.model, cache.display()))?
+        }
     };
 
     let options = InferenceOptions {
@@ -300,6 +313,9 @@ mod tests {
         assert!(parse(&["--threads", "0", "a.png"]).is_err());
         assert!(parse(&["--model-dir", "/a", "--cache-dir", "/b", "a.png"]).is_err());
         assert!(parse(&["--download", "--model-dir", "/a"]).is_err());
+        assert!(parse(&["--download", "page.png"]).is_err());
+        assert!(parse(&["--download", "--line"]).is_err());
+        assert!(parse(&["--download", "--threads", "2"]).is_err());
         assert!(parse(&[]).is_err());
     }
 }

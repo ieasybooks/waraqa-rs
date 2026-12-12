@@ -65,25 +65,24 @@ impl LineDetector {
         }
 
         let padded = pad_replicate(gray, MARGIN);
-        let scale = (SMALL as f32 / padded.height() as f32).min(MAX_ZOOM);
-        let big = if scale > 1.0 {
+        let scale = (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM);
+        let (big, scale_x, scale_y) = if scale > 1.0 {
             let bw = ((padded.width() as f32 * scale).round() as u32).max(1);
             let bh = ((padded.height() as f32 * scale).round() as u32).max(1);
-            image::imageops::resize(&padded, bw, bh, FilterType::CatmullRom)
+            let sx = bw as f32 / padded.width() as f32;
+            let sy = bh as f32 / padded.height() as f32;
+            (
+                image::imageops::resize(&padded, bw, bh, FilterType::CatmullRom),
+                sx,
+                sy,
+            )
         } else {
-            padded
+            (padded, 1.0, 1.0)
         };
-        let mut boxes = Vec::new();
-        for b in self.detect_single(&big)? {
-            let x0 = (b.x0 / scale - MARGIN as f32).max(0.0);
-            let y0 = (b.y0 / scale - MARGIN as f32).max(0.0);
-            let x1 = (b.x1 / scale - MARGIN as f32).min(width as f32);
-            let y1 = (b.y1 / scale - MARGIN as f32).min(height as f32);
-            if x1 - x0 >= 2.0 && y1 - y0 >= 2.0 {
-                boxes.push(Box2D::new(x0, y0, x1, y1));
-            }
-        }
-        Ok(boxes)
+        let detected = self.detect_single(&big)?;
+        Ok(unscale_small_boxes(
+            detected, scale_x, scale_y, width, height,
+        ))
     }
 
     fn detect_single(&mut self, gray: &GrayImage) -> Result<Vec<Box2D>> {
@@ -95,23 +94,46 @@ impl LineDetector {
             .session
             .run(ort::inputs![self.input_name.as_str() => &input])
             .map_err(|e| Error::Inference(e.to_string()))?;
+        if outputs.len() == 0 {
+            return Err(Error::Inference("DBNet session returned no outputs".into()));
+        }
         let (shape, prob) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| Error::Inference(e.to_string()))?;
-        if shape.len() != 4 || shape[0] != 1 || shape[1] != 1 {
+        if shape.len() != 4 || shape[0] != 1 || shape[1] != 1 || shape[2] <= 0 || shape[3] <= 0 {
             return Err(Error::Inference(format!(
                 "unexpected DBNet output shape: {shape:?}"
             )));
         }
         let ph = shape[2] as usize;
         let pw = shape[3] as usize;
-        if prob.len() != ph * pw {
+        if ph.checked_mul(pw) != Some(prob.len()) {
             return Err(Error::Inference(
                 "DBNet output tensor length mismatch".into(),
             ));
         }
         Ok(boxes_from_prob_map(prob, pw, ph, width, height))
     }
+}
+
+fn unscale_small_boxes(
+    detected: Vec<Box2D>,
+    scale_x: f32,
+    scale_y: f32,
+    width: usize,
+    height: usize,
+) -> Vec<Box2D> {
+    let mut boxes = Vec::new();
+    for b in detected {
+        let x0 = (b.x0 / scale_x - MARGIN as f32).max(0.0);
+        let y0 = (b.y0 / scale_y - MARGIN as f32).max(0.0);
+        let x1 = (b.x1 / scale_x - MARGIN as f32).min(width as f32);
+        let y1 = (b.y1 / scale_y - MARGIN as f32).min(height as f32);
+        if x1 - x0 >= 2.0 && y1 - y0 >= 2.0 {
+            boxes.push(Box2D::new(x0, y0, x1, y1));
+        }
+    }
+    boxes
 }
 
 fn pad_replicate(src: &GrayImage, margin: usize) -> GrayImage {
@@ -439,5 +461,48 @@ mod tests {
         let b = boxes[0];
         assert!(b.x0 < 40.0 && b.x1 > 200.0);
         assert!(b.y0 < 80.0 && b.y1 > 100.0);
+    }
+
+    #[test]
+    fn small_height_unscale_keeps_exact_coordinates_when_padded_exceeds_small() {
+        // For height=155, padded height is 171 > SMALL (160) so scale clamps to 1.0 (no resize).
+        let detected = vec![Box2D::new(
+            10.0 + MARGIN as f32,
+            20.0 + MARGIN as f32,
+            850.0 + MARGIN as f32,
+            60.0 + MARGIN as f32,
+        )];
+        let unscaled = unscale_small_boxes(detected, 1.0, 1.0, 900, 155);
+        assert_eq!(unscaled, vec![Box2D::new(10.0, 20.0, 850.0, 60.0)]);
+    }
+
+    #[test]
+    fn prob_map_filters_weak_and_tiny_components_and_handles_tilted_line() {
+        let (pw, ph) = (128, 128);
+        let mut prob = vec![0.0_f32; pw * ph];
+        // Tiny 2x2 dot (smaller than MIN_SIZE = 3)
+        for y in 5..7 {
+            for x in 5..7 {
+                prob[y * pw + x] = 0.95;
+            }
+        }
+        // Weak component (above THRESHOLD 0.3, below BOX_THRESHOLD 0.6)
+        for y in 15..25 {
+            for x in 10..60 {
+                prob[y * pw + x] = 0.45;
+            }
+        }
+        // Tilted strong bar
+        for i in 0..50 {
+            let x = 25 + i;
+            let y = 60 + i / 3;
+            for dy in 0..6 {
+                prob[(y + dy) * pw + x] = 0.9;
+            }
+        }
+        let boxes = boxes_from_prob_map(&prob, pw, ph, 128, 128);
+        assert_eq!(boxes.len(), 1);
+        assert!(boxes[0].x0 < 25.0 && boxes[0].x1 > 74.0);
+        assert!(boxes[0].y0 < 60.0 && boxes[0].y1 > 80.0);
     }
 }

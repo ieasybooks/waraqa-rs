@@ -15,12 +15,14 @@ use crate::error::{Error, Result};
 use crate::models::{LINES_FILE, Model};
 use crate::order::{Box2D, order_lines};
 use crate::preprocess::{
-    DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH, WIDTH_STRIDE, line_crop, normalize_contrast,
-    prepare_line_crops, scale_to_height, to_gray,
+    MIN_LINE_WIDTH, line_crop, normalize_contrast, prepare_line_crops, scale_to_height, to_gray,
 };
 use crate::runtime;
 use crate::text_lines::LineDetector;
 
+const DEFAULT_LINE_HEIGHT: usize = 64;
+const WIDTH_STRIDE: usize = 4;
+const DEFAULT_MAX_WIDTH: usize = 512 * WIDTH_STRIDE;
 const BATCH_PIXELS: usize = 64 * 1024;
 const PAD_RIGHT: usize = 16;
 
@@ -203,7 +205,7 @@ impl Waraqa {
         let line_height = parse_meta_usize(meta.custom("line_height"), "line_height", 1)
             .transpose()?
             .unwrap_or(DEFAULT_LINE_HEIGHT);
-        let max_width = parse_meta_usize(meta.custom("max_width"), "max_width", 8)
+        let max_width = parse_meta_usize(meta.custom("max_width"), "max_width", MIN_LINE_WIDTH)
             .transpose()?
             .unwrap_or(DEFAULT_MAX_WIDTH);
         drop(meta);
@@ -254,20 +256,24 @@ impl Waraqa {
         let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(images.len());
         let mut inputs: Vec<(usize, Vec<f32>)> = Vec::new();
         for image in images {
+            let start = inputs.len();
+            if image.width() == 0 || image.height() == 0 {
+                groups.push(start..start);
+                continue;
+            }
             let gray = to_gray(image);
             let crops = match crop {
                 LineCrop::None => vec![normalize_contrast(&gray)],
-                LineCrop::Single => prepare_line_crops(&gray).finish(false, None),
+                LineCrop::Single => prepare_line_crops(&gray).finish_single(),
                 LineCrop::AutoSplit => {
                     let prepared = prepare_line_crops(&gray);
                     let detected = match (self.lines.as_mut(), prepared.detection_image()) {
                         (Some(detector), Some(img)) => Some(detector.detect(img)?),
                         _ => None,
                     };
-                    prepared.finish(true, detected.as_deref())
+                    prepared.finish_split(detected.as_deref())
                 }
             };
-            let start = inputs.len();
             for c in &crops {
                 inputs.push(scale_to_height(c, self.line_height, self.max_width));
             }
@@ -493,7 +499,11 @@ impl Waraqa {
         results: &mut [Recognition],
     ) -> Result<()> {
         let bsz = batch.len();
-        let max_w = batch.iter().map(|&i| inputs[i].0).max().unwrap_or(8);
+        let max_w = batch
+            .iter()
+            .map(|&i| inputs[i].0)
+            .max()
+            .unwrap_or(MIN_LINE_WIDTH);
         let width = round_up(max_w + PAD_RIGHT, WIDTH_STRIDE);
         let h = self.line_height;
         let mut x_buf = vec![0.0_f32; bsz * h * width];
@@ -520,6 +530,12 @@ impl Waraqa {
             .run(ort::inputs!["image" => &img_tensor, "widths" => &w_tensor])
             .map_err(|e| Error::Inference(e.to_string()))?;
 
+        if outputs.len() < 2 {
+            return Err(Error::Inference(format!(
+                "expected at least 2 reader outputs, got {}",
+                outputs.len()
+            )));
+        }
         let (lp_shape, logprobs) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| Error::Inference(e.to_string()))?;
@@ -527,7 +543,7 @@ impl Waraqa {
             .try_extract_tensor::<i64>()
             .map_err(|e| Error::Inference(e.to_string()))?;
 
-        if lp_shape.len() != 3 || lp_shape[0] as usize != bsz {
+        if lp_shape.len() != 3 || lp_shape[0] != bsz as i64 || lp_shape[1] < 0 || lp_shape[2] < 0 {
             return Err(Error::Inference(format!(
                 "unexpected reader logprobs shape: {lp_shape:?}"
             )));
@@ -540,6 +556,11 @@ impl Waraqa {
         }
         let steps = lp_shape[1] as usize;
         let classes = lp_shape[2] as usize;
+        if bsz.checked_mul(steps).and_then(|n| n.checked_mul(classes)) != Some(logprobs.len()) {
+            return Err(Error::Inference(
+                "reader logprobs tensor length mismatch".into(),
+            ));
+        }
         if classes != self.alphabet.len() + 1 {
             return Err(Error::Inference(format!(
                 "reader class count {classes} does not match alphabet size {}",

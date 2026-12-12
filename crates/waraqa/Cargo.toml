@@ -26,6 +26,7 @@ thiserror.workspace = true
 unicode-bidi.workspace = true
 
 [dev-dependencies]
+image = { workspace = true, features = ["png"] }
 tempfile.workspace = true
 
 [lints]

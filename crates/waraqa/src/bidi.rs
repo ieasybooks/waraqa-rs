@@ -434,6 +434,8 @@ mod tests {
             ("Plain English 123 (2026)", "Plain English 123 (2026)"),
             // Pure Arabic-Indic digits stay LTR
             ("١٢٣", "١٢٣"),
+            // Arabic + Latin + Arabic-Indic digits exercises islands(..., false)
+            ("١٢٣ ABC لاثم", "مثال ABC ١٢٣"),
         ];
         for (visual, expected_logical) in cases {
             assert_eq!(
@@ -442,5 +444,15 @@ mod tests {
                 "failed for visual {visual:?}"
             );
         }
+        // Verify LTR paragraph base (base = 0) mirrors UAX #9 directly in visual_label,
+        // including W2 (EN after AL becomes AN inside the RTL run) vs strong L.
+        assert_eq!(
+            visual_label("Figure 1: مثال (2026)", 0),
+            "Figure 1: (2026) لاثم"
+        );
+        assert_eq!(
+            visual_label("Figure 1: مثال (ABC)", 0),
+            "Figure 1: لاثم (ABC)"
+        );
     }
 }

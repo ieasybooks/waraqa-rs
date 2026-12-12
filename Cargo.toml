@@ -18,7 +18,7 @@ doc = false
 [dependencies]
 anyhow.workspace = true
 dirs.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
 serde_json.workspace = true
 waraqa = { path = "crates/waraqa", version = "0.1.0" }
 
@@ -40,7 +40,7 @@ keywords = ["arabic", "ocr", "turath", "onnx", "tashkeel"]
 [workspace.dependencies]
 anyhow = "1.0.104"
 dirs = "7.0.0"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
+image = { version = "0.25.10", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 reqwest = { version = "0.13.5", features = ["blocking"] }
 serde = { version = "1.0.229", features = ["derive"] }
