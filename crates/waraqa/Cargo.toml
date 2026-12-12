@@ -1,6 +1,6 @@
 [package]
 name = "waraqa"
-version.workspace = true
+version = "0.1.0"
 description = "Fast, offline Arabic OCR for modern and classical (turath) printed books on CPU via ONNX Runtime."
 readme = "README.md"
 edition.workspace = true
