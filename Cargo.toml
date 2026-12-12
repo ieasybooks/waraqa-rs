@@ -1,6 +1,6 @@
 [package]
 name = "waraqa-cli"
-version.workspace = true
+version = "0.1.0"
 description = "Fast, offline Arabic OCR for modern and classical (turath) printed books on CPU."
 edition.workspace = true
 rust-version.workspace = true
@@ -42,7 +42,6 @@ resolver = "3"
 members = ["crates/waraqa"]
 
 [workspace.package]
-version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
