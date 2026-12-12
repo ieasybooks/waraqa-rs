@@ -20,7 +20,14 @@ const MIN_INK_RATIO: f32 = 0.003;
 
 pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
     if let DynamicImage::ImageLuma8(g) = image {
-        return g.clone();
+        let (width, height) = g.dimensions();
+        let expected = (width as usize).saturating_mul(height as usize);
+        if g.as_raw().len() == expected {
+            return g.clone();
+        }
+        // `GrayImage::from_raw` permits trailing slack bytes beyond `width * height`.
+        return GrayImage::from_raw(width, height, g.as_raw()[..expected].to_vec())
+            .expect("truncated grayscale buffer matches dimensions");
     }
     if image.color().has_alpha() {
         let rgba = image.to_rgba8();
@@ -1097,5 +1104,16 @@ mod tests {
         ];
         assert!(ink_in_boxes(&boxes, &ink, w, h) > 0.99);
         assert_eq!(finder_rows(&boxes, &ink, w, h), vec![(15, 35), (60, 80)]);
+    }
+
+    #[test]
+    fn to_gray_trims_oversized_luma_backing_buffers() {
+        let oversized = GrayImage::from_raw(64, 64, vec![240_u8; 64 * 64 + 1]).unwrap();
+        assert_eq!(oversized.as_raw().len(), 64 * 64 + 1);
+        let gray = to_gray(&DynamicImage::ImageLuma8(oversized));
+        assert_eq!(gray.dimensions(), (64, 64));
+        assert_eq!(gray.as_raw().len(), 64 * 64);
+        let (w, ink) = scale_to_height(&gray, 64, 2048);
+        assert_eq!((w, ink.len()), (64, 64 * 64));
     }
 }

@@ -173,7 +173,7 @@ fn preprocess_db(gray: &GrayImage) -> (usize, usize, Vec<f32>) {
     };
     let plane = rh * rw;
     let mut out = vec![0.0_f32; 3 * plane];
-    let raw = resized.as_raw();
+    let raw = &resized.as_raw()[..plane];
     for (i, &v) in raw.iter().enumerate() {
         let f = f32::from(v) / 255.0;
         out[i] = (f - MEAN[0]) / STD[0];
@@ -534,5 +534,12 @@ mod tests {
         assert_eq!(boxes.len(), 1);
         assert!(boxes[0].x0 < 25.0 && boxes[0].x1 > 74.0);
         assert!(boxes[0].y0 < 60.0 && boxes[0].y1 > 80.0);
+    }
+
+    #[test]
+    fn preprocess_db_handles_oversized_backing_buffer() {
+        let oversized = GrayImage::from_raw(64, 64, vec![200_u8; 64 * 64 + 1]).unwrap();
+        let (rh, rw, data) = preprocess_db(&oversized);
+        assert_eq!((rh, rw, data.len()), (64, 64, 3 * 64 * 64));
     }
 }
