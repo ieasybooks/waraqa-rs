@@ -4,29 +4,65 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 use image::{DynamicImage, GrayImage, Luma};
-use waraqa::{InferenceOptions, Model, Waraqa, models};
+use waraqa::{InferenceOptions, LineCrop, Model, Waraqa, models};
+
+const ARABIC_SAMPLE_PNG: &[u8] = include_bytes!("fixtures/arabic_page.png");
+
+fn strip_tashkeel(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !('\u{064b}'..='\u{065f}').contains(&c) && c != '\u{0670}')
+        .collect()
+}
 
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH and WARAQA_TEST_MODEL_DIR"]
-fn loads_verified_v1_models_and_handles_blank_and_cancellation() {
+fn recognizes_real_arabic_page_and_handles_blank_and_cancellation() {
     let model_dir = PathBuf::from(
         std::env::var("WARAQA_TEST_MODEL_DIR")
             .expect("set WARAQA_TEST_MODEL_DIR to a verified waraqa/v1 model directory"),
     );
     models::verify(Model::V1, &model_dir).expect("pinned model verification");
 
-    let mut ocr = Waraqa::load(Model::V1, &model_dir, InferenceOptions::default())
+    let mut ocr = Waraqa::load(Model::V1, &model_dir, &InferenceOptions::default())
         .expect("load Waraqa v1 ONNX sessions");
     assert_eq!(ocr.version(), "v1");
     assert_eq!(ocr.line_height(), 64);
 
-    // Blank page should cleanly return zero lines without erroring.
+    let sample = image::load_from_memory(ARABIC_SAMPLE_PNG).expect("decode Arabic sample fixture");
+    let page = ocr.recognize_page(&sample).expect("Arabic page OCR");
+    assert_eq!(page.lines.len(), 2, "expected 2 lines, got: {page:?}");
+    let text = page.text();
+    let stripped = strip_tashkeel(&text);
+    assert!(
+        stripped.contains("بسم الله الرحمن الرحيم"),
+        "missing basmala in OCR output: {text:?}"
+    );
+    assert!(
+        stripped.contains("اللغة العربية"),
+        "missing second line in OCR output: {text:?}"
+    );
+    assert!(
+        text.chars().any(|c| ('\u{064b}'..='\u{0652}').contains(&c)),
+        "expected diacritics preserved in output: {text:?}"
+    );
+
+    let snippet = ocr
+        .recognize_line(&sample, LineCrop::AutoSplit)
+        .expect("snippet line OCR");
+    assert!(
+        strip_tashkeel(&snippet.text).contains("اللغة العربية"),
+        "unexpected snippet output: {snippet:?}"
+    );
+
     let blank = DynamicImage::ImageLuma8(GrayImage::from_pixel(320, 480, Luma([255])));
     let res = ocr.recognize_page(&blank).expect("blank page OCR");
     assert_eq!(res.lines, [] as [waraqa::LineResult; 0]);
     assert_eq!(res.text(), "");
+    let blank_line = ocr
+        .recognize_line(&blank, LineCrop::None)
+        .expect("blank line probe");
+    assert_eq!(blank_line.text, "");
 
-    // Early cancellation stops after page 1 of 3.
     let pages = vec![blank.clone(), blank.clone(), blank];
     let mut seen = 0;
     let partial = ocr

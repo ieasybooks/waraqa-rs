@@ -1,68 +1,50 @@
 //! Image preprocessing matching Waraqa's training and Python inference pipelines.
-//!
-//! Includes grayscale conversion with white alpha compositing, dark-mode inversion,
-//! uneven-paper flattening, contrast stretching, exact area-averaged downscaling /
-//! bicubic upscaling, neighbor-safe page line cropping, and single-line auto-cropping.
 
 use std::collections::VecDeque;
 
-#[cfg(test)]
-use image::Luma;
 use image::{DynamicImage, GrayImage, imageops::FilterType};
 
 use crate::order::Box2D;
 
-/// Default trained line height in pixels (used if model metadata omits `line_height`).
-pub const DEFAULT_LINE_HEIGHT: usize = 64;
-/// Default maximum line width in pixels (512 CTC steps at 4x horizontal stride).
-pub const DEFAULT_MAX_WIDTH: usize = 2048;
+/// Default trained line height in pixels (fallback if model metadata omits `line_height`).
+pub(crate) const DEFAULT_LINE_HEIGHT: usize = 64;
+/// Horizontal downsampling stride of the SVTR reader (widths are padded to multiples of this).
+pub(crate) const WIDTH_STRIDE: usize = 4;
+/// Default maximum line width in pixels (512 CTC steps at `WIDTH_STRIDE`).
+pub(crate) const DEFAULT_MAX_WIDTH: usize = 512 * WIDTH_STRIDE;
 
+const LOW_CONTRAST: f32 = 25.0;
 const UNEVEN: f32 = 40.0;
 const INK_LEVEL: f32 = 0.5;
 const GROW: f32 = 0.35;
 const GAP: f32 = 0.18;
 const FAINT: f32 = 100.0;
 const FINDER_INK: f32 = 0.6;
+const MIN_INK_RATIO: f32 = 0.003;
 
-/// Convert any decoded image into 8-bit grayscale, compositing alpha onto white paper.
-pub fn to_gray(image: &DynamicImage) -> GrayImage {
-    match image {
-        DynamicImage::ImageLuma8(g) => g.clone(),
-        DynamicImage::ImageRgba8(_)
-        | DynamicImage::ImageLumaA8(_)
-        | DynamicImage::ImageRgba16(_)
-        | DynamicImage::ImageLumaA16(_)
-        | DynamicImage::ImageRgba32F(_) => {
-            let rgba = image.to_rgba8();
-            let (width, height) = rgba.dimensions();
-            let mut out = GrayImage::new(width, height);
-            for (dst, px) in out.as_mut().iter_mut().zip(rgba.pixels()) {
-                let alpha = f32::from(px[3]) / 255.0;
-                let red = f32::from(px[0]) * alpha + 255.0 * (1.0 - alpha);
-                let green = f32::from(px[1]) * alpha + 255.0 * (1.0 - alpha);
-                let blue = f32::from(px[2]) * alpha + 255.0 * (1.0 - alpha);
-                *dst = (0.299 * red + 0.587 * green + 0.114 * blue)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
-            out
-        }
-        _ => image.to_luma8(),
+pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
+    if let DynamicImage::ImageLuma8(g) = image {
+        return g.clone();
     }
+    if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut out = GrayImage::new(width, height);
+        for (dst, px) in out.as_mut().iter_mut().zip(rgba.pixels()) {
+            let alpha = f32::from(px[3]) / 255.0;
+            let red = f32::from(px[0]) * alpha + 255.0 * (1.0 - alpha);
+            let green = f32::from(px[1]) * alpha + 255.0 * (1.0 - alpha);
+            let blue = f32::from(px[2]) * alpha + 255.0 * (1.0 - alpha);
+            *dst = (0.299 * red + 0.587 * green + 0.114 * blue)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        return out;
+    }
+    image.to_luma8()
 }
 
-/// Rotate a grayscale image counter-clockwise by 90° (`PIL.Image.ROTATE_90`).
-pub fn rotate_ccw_90(gray: &GrayImage) -> GrayImage {
-    image::imageops::rotate270(gray)
-}
-
-/// Rotate a grayscale image clockwise by 90° (`PIL.Image.ROTATE_270`).
-pub fn rotate_cw_90(gray: &GrayImage) -> GrayImage {
-    image::imageops::rotate90(gray)
-}
-
-/// Histogram-exact percentile in `[0, 100]` over an 8-bit slice (linear interpolation).
-pub fn percentile_u8(pixels: &[u8], pct: f32) -> f32 {
+fn percentile_u8(pixels: &[u8], pct: f32) -> f32 {
     if pixels.is_empty() {
         return 0.0;
     }
@@ -89,41 +71,59 @@ fn hist_nth(hist: &[usize; 256], mut target: usize) -> u8 {
     255
 }
 
-/// Dark text on light paper: invert dark mode, flatten uneven lighting, stretch faint print.
-pub fn normalize_contrast(gray: &GrayImage, gentle: bool) -> GrayImage {
+pub(crate) fn normalize_contrast(gray: &GrayImage) -> GrayImage {
+    normalize_pair(gray).1
+}
+
+/// Returns `(strong, gentle)` normalized grayscale images while computing illumination once.
+fn normalize_pair(gray: &GrayImage) -> (GrayImage, GrayImage) {
     let (w, h) = gray.dimensions();
     if w.min(h) < 4 {
-        return gray.clone();
+        return (gray.clone(), gray.clone());
     }
-    let mut cur = gray.clone();
-    if is_dark(&cur) {
-        for p in cur.as_mut() {
+    let mut base = gray.clone();
+    if is_dark(&base) {
+        for p in base.as_mut() {
             *p = 255 - *p;
         }
     }
-    if w.min(h) >= 8 {
-        let paper = estimate_paper(&cur);
+
+    let (mut strong, mut gentle) = if w.min(h) >= 8 {
+        let paper = estimate_paper(&base);
         let p_lo = percentile_u8(paper.as_raw(), 5.0);
         let p_hi = percentile_u8(paper.as_raw(), 95.0);
-        if !gentle || (p_hi - p_lo > UNEVEN) {
-            for (dst, &bg) in cur.as_mut().iter_mut().zip(paper.as_raw()) {
-                let denom = f32::from(bg.max(1));
-                *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
-            }
+        let mut flattened = base.clone();
+        for (dst, &bg) in flattened.as_mut().iter_mut().zip(paper.as_raw()) {
+            let denom = f32::from(bg.max(1));
+            *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
         }
+        let gentle = if p_hi - p_lo > UNEVEN {
+            flattened.clone()
+        } else {
+            base
+        };
+        (flattened, gentle)
+    } else {
+        (base.clone(), base)
+    };
+
+    let s_lo = percentile_u8(strong.as_raw(), 1.0);
+    let s_hi = percentile_u8(strong.as_raw(), 99.0);
+    stretch_in_place(&mut strong, s_lo, s_hi);
+
+    let g_lo = percentile_u8(gentle.as_raw(), 1.0);
+    let g_hi = percentile_u8(gentle.as_raw(), 99.0);
+    if g_hi - g_lo < FAINT {
+        stretch_in_place(&mut gentle, g_lo, g_hi);
     }
-    let lo = percentile_u8(cur.as_raw(), 1.0);
-    let hi = percentile_u8(cur.as_raw(), 99.0);
-    if !gentle || (hi - lo < FAINT) {
-        stretch_in_place(&mut cur, lo, hi);
-    }
-    cur
+
+    (strong, gentle)
 }
 
 fn is_dark(gray: &GrayImage) -> bool {
     let lo = percentile_u8(gray.as_raw(), 1.0);
     let hi = percentile_u8(gray.as_raw(), 99.0);
-    if hi - lo < 25.0 {
+    if hi - lo < LOW_CONTRAST {
         return false;
     }
     let mid = f32::midpoint(lo, hi);
@@ -136,7 +136,7 @@ fn is_dark(gray: &GrayImage) -> bool {
 }
 
 fn stretch_in_place(gray: &mut GrayImage, lo: f32, hi: f32) {
-    if hi - lo < 25.0 {
+    if hi - lo < LOW_CONTRAST {
         return;
     }
     let scale = 255.0 / (hi - lo);
@@ -145,89 +145,87 @@ fn stretch_in_place(gray: &mut GrayImage, lo: f32, hi: f32) {
     }
 }
 
-/// Paper illumination estimate: morphological closing (dilate then erode) + box blur.
+#[derive(Clone, Copy)]
+enum MorphOp {
+    Dilate,
+    Erode,
+}
+
 fn estimate_paper(gray: &GrayImage) -> GrayImage {
     let (w, h) = gray.dimensions();
     let k = ((w.min(h) as usize / 3) | 1).max(3);
     let radius = k / 2;
-    let dilated = morph_separable(gray, radius, true);
-    let closed = morph_separable(&dilated, radius, false);
+    let dilated = morph_separable(gray, radius, MorphOp::Dilate);
+    let closed = morph_separable(&dilated, radius, MorphOp::Erode);
     box_blur(&closed, radius)
 }
 
-/// O(H*W) separable sliding-window dilation (`is_max = true`) or erosion (`is_max = false`)
-/// with replicate border handling.
-fn morph_separable(src: &GrayImage, radius: usize, is_max: bool) -> GrayImage {
+fn morph_1d(
+    len: usize,
+    radius: usize,
+    op: MorphOp,
+    deque: &mut VecDeque<(usize, u8)>,
+    mut read: impl FnMut(usize) -> u8,
+    mut write: impl FnMut(usize, u8),
+) {
+    deque.clear();
+    let total = len + 2 * radius;
+    for step in 0..total {
+        let idx = step.saturating_sub(radius).min(len - 1);
+        let val = read(idx);
+        while let Some(&(_, back)) = deque.back() {
+            let dominated = match op {
+                MorphOp::Dilate => back <= val,
+                MorphOp::Erode => back >= val,
+            };
+            if dominated {
+                deque.pop_back();
+            } else {
+                break;
+            }
+        }
+        deque.push_back((step, val));
+        if step >= 2 * radius {
+            let out_idx = step - 2 * radius;
+            while let Some(&(front_idx, _)) = deque.front() {
+                if front_idx < out_idx {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            write(out_idx, deque.front().map_or(val, |&(_, v)| v));
+        }
+    }
+}
+
+fn morph_separable(src: &GrayImage, radius: usize, op: MorphOp) -> GrayImage {
     let (w, h) = (src.width() as usize, src.height() as usize);
     let raw = src.as_raw();
     let mut tmp = vec![0_u8; w * h];
     let mut deque: VecDeque<(usize, u8)> = VecDeque::with_capacity(2 * radius + 2);
 
-    // Horizontal pass
     for y in 0..h {
         let row = &raw[y * w..(y + 1) * w];
         let out = &mut tmp[y * w..(y + 1) * w];
-        deque.clear();
-        let total = w + 2 * radius;
-        for step in 0..total {
-            let x = step.saturating_sub(radius).min(w - 1);
-            let val = row[x];
-            while let Some(&(_, back)) = deque.back() {
-                if (is_max && back <= val) || (!is_max && back >= val) {
-                    deque.pop_back();
-                } else {
-                    break;
-                }
-            }
-            deque.push_back((step, val));
-            if step >= 2 * radius {
-                let out_x = step - 2 * radius;
-                while let Some(&(idx, _)) = deque.front() {
-                    if idx < out_x {
-                        deque.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                out[out_x] = deque.front().map_or(val, |&(_, v)| v);
-            }
-        }
+        morph_1d(w, radius, op, &mut deque, |x| row[x], |x, v| out[x] = v);
     }
 
-    // Vertical pass
     let mut dst = vec![0_u8; w * h];
     for x in 0..w {
-        deque.clear();
-        let total = h + 2 * radius;
-        for step in 0..total {
-            let y = step.saturating_sub(radius).min(h - 1);
-            let val = tmp[y * w + x];
-            while let Some(&(_, back)) = deque.back() {
-                if (is_max && back <= val) || (!is_max && back >= val) {
-                    deque.pop_back();
-                } else {
-                    break;
-                }
-            }
-            deque.push_back((step, val));
-            if step >= 2 * radius {
-                let out_y = step - 2 * radius;
-                while let Some(&(idx, _)) = deque.front() {
-                    if idx < out_y {
-                        deque.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                dst[out_y * w + x] = deque.front().map_or(val, |&(_, v)| v);
-            }
-        }
+        morph_1d(
+            h,
+            radius,
+            op,
+            &mut deque,
+            |y| tmp[y * w + x],
+            |y, v| dst[y * w + x] = v,
+        );
     }
 
     GrayImage::from_raw(w as u32, h as u32, dst).expect("matching buffer size")
 }
 
-/// O(H*W) separable box blur with replicate border handling.
 fn box_blur(src: &GrayImage, radius: usize) -> GrayImage {
     let (w, h) = (src.width() as usize, src.height() as usize);
     let k = (2 * radius + 1) as u32;
@@ -269,11 +267,11 @@ fn box_blur(src: &GrayImage, radius: usize) -> GrayImage {
     GrayImage::from_raw(w as u32, h as u32, dst).expect("matching buffer size")
 }
 
-/// Scale a grayscale line crop to `line_height`, converting ink to `1.0` and paper to `0.0`.
+/// Scales a line crop to `line_height`, converting ink to `1.0` and paper to `0.0`.
 ///
-/// Uses exact box-area averaging when downscaling (`h >= line_height`) and bicubic
-/// (`CatmullRom`) when upscaling (`h < line_height`), matching `OpenCV` `INTER_AREA` / `INTER_CUBIC`.
-pub fn scale_to_height(
+/// Uses exact box-area averaging when downscaling (`h >= line_height`) and `CatmullRom`
+/// when upscaling, matching `OpenCV` `INTER_AREA` / `INTER_CUBIC` used in training.
+pub(crate) fn scale_to_height(
     gray: &GrayImage,
     line_height: usize,
     max_width: usize,
@@ -324,12 +322,11 @@ fn resize_area_gray(src: &GrayImage, dst_w: usize, dst_h: usize) -> GrayImage {
             let mut acc = 0.0_f32;
             let mut weight = 0.0_f32;
             for iy in iy0..iy1 {
-                let wy = ((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0);
-                let wy = wy.max(0.0);
+                let wy = (((iy + 1) as f32).min(sy1) - (iy as f32).max(sy0)).max(0.0);
                 let row = &raw[iy * src_w..(iy + 1) * src_w];
                 for (ix, &pixel) in row.iter().enumerate().take(ix1).skip(ix0) {
-                    let wx = ((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0);
-                    let w_xy = wy * wx.max(0.0);
+                    let wx = (((ix + 1) as f32).min(sx1) - (ix as f32).max(sx0)).max(0.0);
+                    let w_xy = wy * wx;
                     acc += f32::from(pixel) * w_xy;
                     weight += w_xy;
                 }
@@ -342,7 +339,7 @@ fn resize_area_gray(src: &GrayImage, dst_w: usize, dst_h: usize) -> GrayImage {
 }
 
 /// Neighbor-safe line crop with training-matched margins (`analyze.py:line_crop`).
-pub fn line_crop(gray: &GrayImage, b: Box2D, neighbors: &[Box2D]) -> GrayImage {
+pub(crate) fn line_crop(gray: &GrayImage, b: Box2D, neighbors: &[Box2D]) -> GrayImage {
     let (width, height) = (gray.width() as usize, gray.height() as usize);
     let h = b.height().max(4.0);
     let cy_b = b.cy();
@@ -378,24 +375,31 @@ pub fn line_crop(gray: &GrayImage, b: Box2D, neighbors: &[Box2D]) -> GrayImage {
     }
 
     let crop = crop_gray(gray, sx0, sy0, sx1, sy1);
-    if crop.width() == 0 || crop.height() == 0 {
-        return crop;
-    }
-
     let pad_t = (sy0 as isize - (b.y0 - 0.18 * h).round() as isize).max(0) as usize;
     let pad_b = ((b.y1 + 0.18 * h).round() as isize - sy1 as isize).max(0) as usize;
     let pad_l = (sx0 as isize - (b.x0 - 0.35 * h).round() as isize).max(0) as usize;
     let pad_r = ((b.x1 + 0.35 * h).round() as isize - sx1 as isize).max(0) as usize;
-
-    if pad_t > 0 || pad_b > 0 || pad_l > 0 || pad_r > 0 {
-        let paper = percentile_u8(crop.as_raw(), 90.0) as u8;
-        pad_constant(&crop, pad_t, pad_b, pad_l, pad_r, paper)
-    } else {
-        crop
-    }
+    pad_to_paper(crop, pad_t, pad_b, pad_l, pad_r)
 }
 
-pub(crate) fn crop_gray(gray: &GrayImage, x0: usize, y0: usize, x1: usize, y1: usize) -> GrayImage {
+fn pad_to_paper(
+    crop: GrayImage,
+    pad_t: usize,
+    pad_b: usize,
+    pad_l: usize,
+    pad_r: usize,
+) -> GrayImage {
+    if crop.width() == 0
+        || crop.height() == 0
+        || (pad_t == 0 && pad_b == 0 && pad_l == 0 && pad_r == 0)
+    {
+        return crop;
+    }
+    let paper = percentile_u8(crop.as_raw(), 90.0) as u8;
+    pad_constant(&crop, pad_t, pad_b, pad_l, pad_r, paper)
+}
+
+fn crop_gray(gray: &GrayImage, x0: usize, y0: usize, x1: usize, y1: usize) -> GrayImage {
     let w = x1.saturating_sub(x0);
     let h = y1.saturating_sub(y0);
     let stride = gray.width() as usize;
@@ -408,7 +412,7 @@ pub(crate) fn crop_gray(gray: &GrayImage, x0: usize, y0: usize, x1: usize, y1: u
     GrayImage::from_raw(w as u32, h as u32, out).expect("matching crop size")
 }
 
-pub(crate) fn pad_constant(
+fn pad_constant(
     src: &GrayImage,
     top: usize,
     bottom: usize,
@@ -428,29 +432,33 @@ pub(crate) fn pad_constant(
     GrayImage::from_raw(nw as u32, nh as u32, out).expect("matching padded size")
 }
 
-/// Callback signature for optional `DBNet` line detection during single-snippet splitting.
-pub type LineFinder<'a> = &'a mut dyn FnMut(&GrayImage) -> crate::Result<Vec<Box2D>>;
+pub(crate) enum PreparedLine {
+    Passthrough(GrayImage),
+    Masked {
+        strong: GrayImage,
+        read: GrayImage,
+        width: usize,
+        height: usize,
+        ink: Vec<bool>,
+        soft: Vec<bool>,
+        bands: Vec<(usize, usize)>,
+    },
+}
 
-/// Auto-crop a single text line (or short multi-line snippet), matching `ocr.py:line_crops`.
-#[allow(clippy::too_many_lines)]
-pub fn line_crops(
-    gray: &GrayImage,
-    split: bool,
-    finder: Option<LineFinder<'_>>,
-) -> crate::Result<Vec<GrayImage>> {
-    let g = normalize_contrast(gray, false);
-    let read = normalize_contrast(gray, true);
-    let (width, height) = (g.width() as usize, g.height() as usize);
-    let min_v = g.as_raw().iter().copied().min().unwrap_or(0);
-    let max_v = g.as_raw().iter().copied().max().unwrap_or(0);
-    if width.min(height) < 4 || max_v.saturating_sub(min_v) < 25 {
-        return Ok(vec![read]);
+/// Auto-crop preparation for single text lines or short snippets (`ocr.py:line_crops`).
+pub(crate) fn prepare_line_crops(gray: &GrayImage) -> PreparedLine {
+    let (strong, read) = normalize_pair(gray);
+    let (width, height) = (strong.width() as usize, strong.height() as usize);
+    let min_v = strong.as_raw().iter().copied().min().unwrap_or(0);
+    let max_v = strong.as_raw().iter().copied().max().unwrap_or(0);
+    if width.min(height) < 4 || f32::from(max_v.saturating_sub(min_v)) < LOW_CONTRAST {
+        return PreparedLine::Passthrough(read);
     }
 
     let blurred = if width.min(height) < 36 {
-        g.clone()
+        strong.clone()
     } else {
-        median_3x3(&g)
+        median_3x3(&strong)
     };
     let otsu = f32::from(otsu_threshold(&blurred));
     let lo = f32::from(blurred.as_raw().iter().copied().min().unwrap_or(0));
@@ -463,121 +471,178 @@ pub fn line_crops(
         .iter()
         .map(|&v| f32::from(v) <= strict)
         .collect();
-    let strict_mask: Vec<bool> = g.as_raw().iter().map(|&v| f32::from(v) <= strict).collect();
+    let strict_mask: Vec<bool> = strong
+        .as_raw()
+        .iter()
+        .map(|&v| f32::from(v) <= strict)
+        .collect();
     let ink = joined_components(&strict_mask, &seeds, width, height);
-    let loose_mask: Vec<bool> = g.as_raw().iter().map(|&v| f32::from(v) <= loose).collect();
+    let loose_mask: Vec<bool> = strong
+        .as_raw()
+        .iter()
+        .map(|&v| f32::from(v) <= loose)
+        .collect();
     let soft = joined_components(&loose_mask, &ink, width, height);
+    let bands = text_bands(&ink, width, height);
 
-    let mut bands = text_bands(&ink, width, height);
-    if split && let Some(detect_fn) = finder {
-        let boxes = detect_fn(&g)?;
-        let rows = finder_rows(&boxes, &ink, width, height);
-        if rows.len() > bands.len() && ink_in_boxes(&boxes, &ink, width, height) >= FINDER_INK {
-            bands = rows;
+    PreparedLine::Masked {
+        strong,
+        read,
+        width,
+        height,
+        ink,
+        soft,
+        bands,
+    }
+}
+
+impl PreparedLine {
+    pub(crate) fn detection_image(&self) -> Option<&GrayImage> {
+        match self {
+            Self::Passthrough(_) => None,
+            Self::Masked { strong, .. } => Some(strong),
         }
     }
-    if bands.is_empty() {
-        return Ok(vec![read]);
-    }
-    if !split || bands.len() == 1 {
-        let best = *bands
-            .iter()
-            .max_by_key(|&&(a, b)| b.saturating_sub(a))
-            .expect("non-empty bands");
-        bands = vec![best];
-    }
 
-    let mut crops = Vec::with_capacity(bands.len());
-    for (i, &(top, bottom)) in bands.iter().enumerate() {
-        let mut first_col: Option<usize> = None;
-        let mut last_col: usize = 0;
-        for x in 0..width {
-            if (top..bottom).any(|y| ink[y * width + x]) {
-                if first_col.is_none() {
-                    first_col = Some(x);
-                }
-                last_col = x;
+    pub(crate) fn finish(self, split: bool, detected_boxes: Option<&[Box2D]>) -> Vec<GrayImage> {
+        let Self::Masked {
+            read,
+            width,
+            height,
+            ink,
+            soft,
+            mut bands,
+            ..
+        } = self
+        else {
+            let Self::Passthrough(read) = self else {
+                unreachable!()
+            };
+            return vec![read];
+        };
+
+        if split && let Some(boxes) = detected_boxes {
+            let rows = finder_rows(boxes, &ink, width, height);
+            if rows.len() > bands.len() && ink_in_boxes(boxes, &ink, width, height) >= FINDER_INK {
+                bands = rows;
             }
         }
-        let Some(c0) = first_col else { continue };
-        let c1 = last_col + 1;
-        let th = (bottom - top) as f32;
-        let up = if i > 0 {
-            usize::midpoint(bands[i - 1].1, top)
-        } else {
-            0
-        };
-        let down = if i + 1 < bands.len() {
-            usize::midpoint(bottom, bands[i + 1].0)
-        } else {
-            height
-        };
-        let grow = (GROW * th).round().max(1.0) as usize;
-        let mut left = c0;
-        let mut right = c1;
-        let need = (0.003 * (right - left) as f32).max(1.0);
-        let mut t = top;
-        let mut b = bottom;
-        let min_t = up.max(top.saturating_sub(grow));
-        let max_b = down.min(bottom + grow);
-
-        while t > min_t
-            && ((left..right).filter(|&x| soft[(t - 1) * width + x]).count() as f32) >= need
-        {
-            t -= 1;
+        if bands.is_empty() {
+            return vec![read];
         }
-        while b < max_b && ((left..right).filter(|&x| soft[b * width + x]).count() as f32) >= need {
-            b += 1;
-        }
-        let min_l = c0.saturating_sub(grow);
-        let max_r = width.min(c1 + grow);
-        while left > min_l && (t..b).any(|y| soft[y * width + (left - 1)]) {
-            left -= 1;
-        }
-        while right < max_r && (t..b).any(|y| soft[y * width + right]) {
-            right += 1;
+        if !split || bands.len() == 1 {
+            let best = *bands
+                .iter()
+                .max_by_key(|&&(a, b)| b.saturating_sub(a))
+                .expect("non-empty bands");
+            bands = vec![best];
         }
 
-        let th_final = (b - t) as f32;
-        let pv = (0.2 * th_final).round().max(2.0) as isize;
-        let ph = (0.4 * th_final).round().max(2.0) as isize;
-        let y0_want = t as isize - pv;
-        let y1_want = b as isize + pv;
-        let x0_want = left as isize - ph;
-        let x1_want = right as isize + ph;
-        let y0 = y0_want.max(up as isize) as usize;
-        let y1 = y1_want.min(down as isize) as usize;
-        let x0 = x0_want.max(0) as usize;
-        let x1 = x1_want.min(width as isize) as usize;
-
-        let mut crop = crop_gray(&read, x0, y0, x1, y1);
-        let pad_t = if i == 0 {
-            (y0 as isize - y0_want).max(0) as usize
-        } else {
-            0
-        };
-        let pad_b = if i + 1 == bands.len() {
-            (y1_want - y1 as isize).max(0) as usize
-        } else {
-            0
-        };
-        let pad_l = (x0 as isize - x0_want).max(0) as usize;
-        let pad_r = (x1_want - x1 as isize).max(0) as usize;
-        if crop.width() > 0
-            && crop.height() > 0
-            && (pad_t > 0 || pad_b > 0 || pad_l > 0 || pad_r > 0)
-        {
-            let paper = percentile_u8(crop.as_raw(), 90.0) as u8;
-            crop = pad_constant(&crop, pad_t, pad_b, pad_l, pad_r, paper);
+        let mut crops = Vec::with_capacity(bands.len());
+        for (i, &(top, bottom)) in bands.iter().enumerate() {
+            let up = if i > 0 {
+                usize::midpoint(bands[i - 1].1, top)
+            } else {
+                0
+            };
+            let down = if i + 1 < bands.len() {
+                usize::midpoint(bottom, bands[i + 1].0)
+            } else {
+                height
+            };
+            if let Some(crop) = crop_band(
+                &read,
+                &ink,
+                &soft,
+                (top, bottom),
+                (up, down),
+                i == 0,
+                i + 1 == bands.len(),
+            ) {
+                crops.push(crop);
+            }
         }
-        crops.push(crop);
+
+        if crops.is_empty() { vec![read] } else { crops }
+    }
+}
+
+fn crop_band(
+    read: &GrayImage,
+    ink: &[bool],
+    soft: &[bool],
+    band: (usize, usize),
+    limits: (usize, usize),
+    is_first: bool,
+    is_last: bool,
+) -> Option<GrayImage> {
+    let (width, _) = (read.width() as usize, read.height() as usize);
+    let (top, bottom) = band;
+    let (up, down) = limits;
+    let mut first_col: Option<usize> = None;
+    let mut last_col: usize = 0;
+    for x in 0..width {
+        if (top..bottom).any(|y| ink[y * width + x]) {
+            if first_col.is_none() {
+                first_col = Some(x);
+            }
+            last_col = x;
+        }
+    }
+    let c0 = first_col?;
+    let c1 = last_col + 1;
+    let th = (bottom - top) as f32;
+    let grow = (GROW * th).round().max(1.0) as usize;
+    let mut left = c0;
+    let mut right = c1;
+    let need = (MIN_INK_RATIO * (right - left) as f32).max(1.0);
+    let mut t = top;
+    let mut b = bottom;
+    let min_t = up.max(top.saturating_sub(grow));
+    let max_b = down.min(bottom + grow);
+
+    while t > min_t && ((left..right).filter(|&x| soft[(t - 1) * width + x]).count() as f32) >= need
+    {
+        t -= 1;
+    }
+    while b < max_b && ((left..right).filter(|&x| soft[b * width + x]).count() as f32) >= need {
+        b += 1;
+    }
+    let min_l = c0.saturating_sub(grow);
+    let max_r = width.min(c1 + grow);
+    while left > min_l && (t..b).any(|y| soft[y * width + (left - 1)]) {
+        left -= 1;
+    }
+    while right < max_r && (t..b).any(|y| soft[y * width + right]) {
+        right += 1;
     }
 
-    if crops.is_empty() {
-        Ok(vec![read])
+    let th_final = (b - t) as f32;
+    let pv = (0.2 * th_final).round().max(2.0) as isize;
+    let ph = (0.4 * th_final).round().max(2.0) as isize;
+    let y0_want = t as isize - pv;
+    let y1_want = b as isize + pv;
+    let x0_want = left as isize - ph;
+    let x1_want = right as isize + ph;
+    let y0 = y0_want.max(up as isize) as usize;
+    let y1 = y1_want.min(down as isize) as usize;
+    let x0 = x0_want.max(0) as usize;
+    let x1 = x1_want.min(width as isize) as usize;
+
+    let crop = crop_gray(read, x0, y0, x1, y1);
+    let pad_t = if is_first {
+        (y0 as isize - y0_want).max(0) as usize
     } else {
-        Ok(crops)
-    }
+        0
+    };
+    let pad_b = if is_last {
+        (y1_want - y1 as isize).max(0) as usize
+    } else {
+        0
+    };
+    let pad_l = (x0 as isize - x0_want).max(0) as usize;
+    let pad_r = (x1_want - x1 as isize).max(0) as usize;
+    Some(pad_to_paper(crop, pad_t, pad_b, pad_l, pad_r))
 }
 
 fn median_3x3(src: &GrayImage) -> GrayImage {
@@ -644,7 +709,6 @@ fn otsu_threshold(src: &GrayImage) -> u8 {
     best_t
 }
 
-/// 8-connected components of `mask` reachable from `seeds`, with flood guard.
 fn joined_components(mask: &[bool], seeds: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut out = seeds.to_vec();
     let mut visited = vec![false; w * h];
@@ -690,7 +754,7 @@ fn joined_components(mask: &[bool], seeds: &[bool], w: usize, h: usize) -> Vec<b
 }
 
 fn text_bands(ink: &[bool], w: usize, h: usize) -> Vec<(usize, usize)> {
-    let thresh = (0.003 * w as f32).max(1.0);
+    let thresh = (MIN_INK_RATIO * w as f32).max(1.0);
     let mut runs = Vec::new();
     let mut start: Option<usize> = None;
     for y in 0..h {
@@ -844,49 +908,37 @@ fn finder_rows(boxes: &[Box2D], ink: &[bool], w: usize, h: usize) -> Vec<(usize,
     out
 }
 
-/// Replicate-border pad helper used for small-image `DBNet` detection.
-pub(crate) fn pad_replicate(src: &GrayImage, margin: usize) -> GrayImage {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let nw = w + 2 * margin;
-    let nh = h + 2 * margin;
-    let raw = src.as_raw();
-    let mut out = vec![0_u8; nw * nh];
-    for ny in 0..nh {
-        let sy = ny.saturating_sub(margin).min(h - 1);
-        for nx in 0..nw {
-            let sx = nx.saturating_sub(margin).min(w - 1);
-            out[ny * nw + nx] = raw[sy * w + sx];
-        }
-    }
-    GrayImage::from_raw(nw as u32, nh as u32, out).expect("matching replicate pad")
-}
-
-/// Blank-pixel helper for unit tests.
-#[cfg(test)]
-pub(crate) fn solid_gray(w: u32, h: u32, val: u8) -> GrayImage {
-    GrayImage::from_pixel(w, h, Luma([val]))
-}
-
 #[cfg(test)]
 mod tests {
+    use image::{Luma, Rgba, RgbaImage};
+
     use super::*;
 
     #[test]
+    fn to_gray_composites_transparent_pixels_onto_white() {
+        let mut rgba = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 0]));
+        rgba.put_pixel(1, 1, Rgba([0, 0, 0, 255]));
+        let gray = to_gray(&DynamicImage::ImageRgba8(rgba));
+        assert_eq!(gray.get_pixel(0, 0)[0], 255);
+        assert_eq!(gray.get_pixel(1, 1)[0], 0);
+    }
+
+    #[test]
     fn dark_background_inverts_to_light_paper() {
-        let mut img = solid_gray(200, 48, 15);
+        let mut img = GrayImage::from_pixel(200, 48, Luma([15]));
         for y in 16..32 {
             for x in 30..170 {
                 img.put_pixel(x, y, Luma([240]));
             }
         }
-        let norm = normalize_contrast(&img, false);
+        let (norm, _) = normalize_pair(&img);
         assert!(norm.get_pixel(5, 5)[0] > 200);
         assert!(norm.get_pixel(100, 24)[0] < 60);
     }
 
     #[test]
     fn neighbor_safe_line_crop_prevents_vertical_bleed() {
-        let mut gray = solid_gray(400, 120, 250);
+        let mut gray = GrayImage::from_pixel(400, 120, Luma([250]));
         for y in 24..36 {
             for x in 100..350 {
                 gray.put_pixel(x, y, Luma([15]));
@@ -915,5 +967,22 @@ mod tests {
                 > 200
         );
         assert!(crop_b.as_raw()[..w_b].iter().copied().min().unwrap() > 200);
+    }
+
+    #[test]
+    fn prepare_line_crops_splits_two_stacked_lines_when_requested() {
+        let mut gray = GrayImage::from_pixel(300, 120, Luma([250]));
+        for y in 20..36 {
+            for x in 40..260 {
+                gray.put_pixel(x, y, Luma([10]));
+            }
+        }
+        for y in 74..90 {
+            for x in 40..260 {
+                gray.put_pixel(x, y, Luma([10]));
+            }
+        }
+        assert_eq!(prepare_line_crops(&gray).finish(true, None).len(), 2);
+        assert_eq!(prepare_line_crops(&gray).finish(false, None).len(), 1);
     }
 }

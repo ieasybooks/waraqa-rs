@@ -1825,7 +1825,6 @@ dependencies = [
  "dirs",
  "image",
  "serde_json",
- "tempfile",
  "waraqa",
 ]
 

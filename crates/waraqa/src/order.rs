@@ -16,17 +16,42 @@ pub struct Box2D {
 }
 
 impl Box2D {
-    /// Create a bounding box from corner coordinates.
+    /// Construct a bounding box from `(x0, y0, x1, y1)` corners.
     pub const fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
         Self { x0, y0, x1, y1 }
     }
 
-    /// Horizontal span (`x1 - x0`).
+    pub(crate) fn from_points(points: impl IntoIterator<Item = (f32, f32)>) -> Option<Self> {
+        let mut iter = points.into_iter();
+        let (x, y) = iter.next()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (x, y, x, y);
+        for (px, py) in iter {
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+        }
+        Some(Self { x0, y0, x1, y1 })
+    }
+
+    pub(crate) fn union_all(boxes: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut iter = boxes.into_iter();
+        let mut acc = iter.next()?;
+        for b in iter {
+            acc.x0 = acc.x0.min(b.x0);
+            acc.y0 = acc.y0.min(b.y0);
+            acc.x1 = acc.x1.max(b.x1);
+            acc.y1 = acc.y1.max(b.y1);
+        }
+        Some(acc)
+    }
+
+    /// Horizontal span (`x1 - x0`, clamped at `0.0`).
     pub fn width(self) -> f32 {
         (self.x1 - self.x0).max(0.0)
     }
 
-    /// Vertical span (`y1 - y0`).
+    /// Vertical span (`y1 - y0`, clamped at `0.0`).
     pub fn height(self) -> f32 {
         (self.y1 - self.y0).max(0.0)
     }
@@ -40,10 +65,13 @@ impl Box2D {
     pub fn cy(self) -> f32 {
         f32::midpoint(self.y0, self.y1)
     }
+
+    pub(crate) fn aspect_ratio(self) -> f32 {
+        self.width() / self.height().max(1.0)
+    }
 }
 
-/// Median line height across all boxes (minimum 1.0).
-pub fn median_line_height(boxes: &[Box2D]) -> f32 {
+fn median_line_height(boxes: &[Box2D]) -> f32 {
     if boxes.is_empty() {
         return 1.0;
     }
@@ -52,8 +80,7 @@ pub fn median_line_height(boxes: &[Box2D]) -> f32 {
     hs[hs.len() / 2].max(1.0)
 }
 
-/// Split a landscape two-page spread into `(right_page_indices, left_page_indices)` (RTL order).
-pub fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usize>, Vec<usize>)> {
+fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usize>, Vec<usize>)> {
     if width < 1.1 * height || boxes.len() < 6 {
         return None;
     }
@@ -75,8 +102,7 @@ pub fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usi
         }
     }
 
-    let allowed = (0.04 * boxes.len() as f32).floor() as usize;
-    let allowed = allowed.max(1);
+    let allowed = ((0.04 * boxes.len() as f32).floor() as usize).max(1);
     let x_start = (0.35 * width) as usize;
     let x_end = ((0.65 * width) as usize).min(w_int);
     let mut best_run = 0_usize;
@@ -111,8 +137,7 @@ pub fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usi
     Some((right, left))
 }
 
-/// Group line indices into horizontal columns, returned right-to-left.
-pub fn columns(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Vec<usize>> {
+fn columns(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Vec<usize>> {
     struct Group {
         x1: f32,
         ids: Vec<usize>,
@@ -138,11 +163,7 @@ pub fn columns(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Vec<usize>> {
     groups.into_iter().map(|g| g.ids).collect()
 }
 
-/// Compute Arabic RTL reading order for all detected line boxes on a page.
-///
-/// Handles landscape two-page spreads (right page before left page), single-column pages,
-/// and portrait multi-column layouts with full-width spanning headings or intro lines.
-pub fn order_lines(boxes: &[Box2D], width: f32, height: f32) -> Vec<usize> {
+pub(crate) fn order_lines(boxes: &[Box2D], width: f32, height: f32) -> Vec<usize> {
     if boxes.is_empty() {
         return Vec::new();
     }
@@ -174,15 +195,10 @@ fn order_page_part(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
     if ids.len() < 3 {
         return emit_band(ids, boxes, hm);
     }
-    let x_min = ids
-        .iter()
-        .map(|&i| boxes[i].x0)
-        .fold(f32::INFINITY, f32::min);
-    let x_max = ids
-        .iter()
-        .map(|&i| boxes[i].x1)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let span_w = (x_max - x_min).max(1.0);
+    let Some(part_bounds) = Box2D::union_all(ids.iter().map(|&i| boxes[i])) else {
+        return Vec::new();
+    };
+    let span_w = part_bounds.width().max(1.0);
 
     let narrow: Vec<usize> = ids
         .iter()
@@ -197,27 +213,15 @@ fn order_page_part(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
         return emit_band(ids, boxes, hm);
     }
 
-    let col_bounds: Vec<(f32, f32, f32, f32)> = narrow_cols
+    let col_bounds: Vec<Box2D> = narrow_cols
         .iter()
-        .map(|c| {
-            let cx0 = c.iter().map(|&i| boxes[i].x0).fold(f32::INFINITY, f32::min);
-            let cy0 = c.iter().map(|&i| boxes[i].y0).fold(f32::INFINITY, f32::min);
-            let cx1 = c
-                .iter()
-                .map(|&i| boxes[i].x1)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let cy1 = c
-                .iter()
-                .map(|&i| boxes[i].y1)
-                .fold(f32::NEG_INFINITY, f32::max);
-            (cx0, cy0, cx1, cy1)
-        })
+        .filter_map(|c| Box2D::union_all(c.iter().map(|&i| boxes[i])))
         .collect();
 
     let has_side_by_side = col_bounds.iter().enumerate().any(|(idx, a)| {
         col_bounds[idx + 1..]
             .iter()
-            .any(|b| a.1.max(b.1) < a.3.min(b.3))
+            .any(|b| a.y0.max(b.y0) < a.y1.min(b.y1))
     });
     if !has_side_by_side {
         return emit_band(ids, boxes, hm);
@@ -230,7 +234,7 @@ fn order_page_part(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
             let eb = boxes[i];
             let overlaps = col_bounds
                 .iter()
-                .filter(|&&(cx0, _, cx1, _)| eb.x1.min(cx1) - eb.x0.max(cx0) > 0.2 * hm)
+                .filter(|col| eb.x1.min(col.x1) - eb.x0.max(col.x0) > 0.2 * hm)
                 .count();
             overlaps >= 2
         })
@@ -287,16 +291,16 @@ mod tests {
     #[test]
     fn portrait_two_column_with_spanning_headings_keeps_rtl_order() {
         let boxes = vec![
-            Box2D::new(150.0, 80.0, 850.0, 130.0),  // 0: spanning heading 1
-            Box2D::new(540.0, 180.0, 900.0, 215.0), // 1: right col 1
-            Box2D::new(540.0, 235.0, 900.0, 270.0), // 2: right col 1
-            Box2D::new(100.0, 180.0, 460.0, 215.0), // 3: left col 1
-            Box2D::new(100.0, 235.0, 460.0, 270.0), // 4: left col 1
-            Box2D::new(150.0, 340.0, 850.0, 390.0), // 5: spanning heading 2
-            Box2D::new(540.0, 440.0, 900.0, 475.0), // 6: right col 2
-            Box2D::new(540.0, 495.0, 900.0, 530.0), // 7: right col 2
-            Box2D::new(100.0, 440.0, 460.0, 475.0), // 8: left col 2
-            Box2D::new(100.0, 495.0, 460.0, 530.0), // 9: left col 2
+            Box2D::new(150.0, 80.0, 850.0, 130.0),
+            Box2D::new(540.0, 180.0, 900.0, 215.0),
+            Box2D::new(540.0, 235.0, 900.0, 270.0),
+            Box2D::new(100.0, 180.0, 460.0, 215.0),
+            Box2D::new(100.0, 235.0, 460.0, 270.0),
+            Box2D::new(150.0, 340.0, 850.0, 390.0),
+            Box2D::new(540.0, 440.0, 900.0, 475.0),
+            Box2D::new(540.0, 495.0, 900.0, 530.0),
+            Box2D::new(100.0, 440.0, 460.0, 475.0),
+            Box2D::new(100.0, 495.0, 460.0, 530.0),
         ];
         assert_eq!(
             order_lines(&boxes, 1000.0, 1400.0),
@@ -307,12 +311,12 @@ mod tests {
     #[test]
     fn landscape_spread_reads_right_page_before_left_page() {
         let boxes = vec![
-            Box2D::new(100.0, 100.0, 700.0, 140.0), // 0: left page line 1
-            Box2D::new(100.0, 160.0, 700.0, 200.0), // 1: left page line 2
-            Box2D::new(100.0, 220.0, 700.0, 260.0), // 2: left page line 3
-            Box2D::new(1050.0, 100.0, 1650.0, 140.0), // 3: right page line 1
-            Box2D::new(1050.0, 160.0, 1650.0, 200.0), // 4: right page line 2
-            Box2D::new(1050.0, 220.0, 1650.0, 260.0), // 5: right page line 3
+            Box2D::new(100.0, 100.0, 700.0, 140.0),
+            Box2D::new(100.0, 160.0, 700.0, 200.0),
+            Box2D::new(100.0, 220.0, 700.0, 260.0),
+            Box2D::new(1050.0, 100.0, 1650.0, 140.0),
+            Box2D::new(1050.0, 160.0, 1650.0, 200.0),
+            Box2D::new(1050.0, 220.0, 1650.0, 260.0),
         ];
         assert_eq!(order_lines(&boxes, 1800.0, 1000.0), vec![3, 4, 5, 0, 1, 2]);
     }

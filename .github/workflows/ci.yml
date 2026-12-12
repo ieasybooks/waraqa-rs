@@ -25,6 +25,7 @@ jobs:
           add-rust-environment-hash-key: false
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo check -p waraqa --no-default-features --locked
       - run: cargo test --workspace --locked
 
   real-models:
@@ -53,7 +54,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/waraqa-cache
-          key: waraqa-models-v1-4b365feb-6e58ad7b
+          key: waraqa-models-v1-${{ hashFiles('crates/waraqa/src/models.rs') }}
       - name: Download and verify pinned models
         run: cargo run --locked -- --download --cache-dir "$RUNNER_TEMP/waraqa-cache"
       - name: Run opt-in real-model tests

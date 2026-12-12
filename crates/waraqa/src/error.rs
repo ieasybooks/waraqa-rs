@@ -11,9 +11,6 @@ pub enum Error {
     /// Filesystem or I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// Image decoding or encoding failure.
-    #[error("image error: {0}")]
-    Image(#[from] image::ImageError),
     /// Missing, corrupt, or invalid pinned model files.
     #[error("model error: {0}")]
     Model(String),

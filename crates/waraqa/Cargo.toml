@@ -1,6 +1,6 @@
 [package]
 name = "waraqa"
-version = "0.1.0"
+version.workspace = true
 description = "Fast, offline Arabic OCR for modern and classical (turath) printed books on CPU via ONNX Runtime."
 readme = "README.md"
 edition.workspace = true
@@ -10,16 +10,23 @@ repository.workspace = true
 keywords.workspace = true
 categories = ["text-processing", "computer-vision"]
 
+[features]
+default = ["download"]
+download = ["dep:reqwest", "dep:tempfile"]
+
 [dependencies]
 image.workspace = true
 ort.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 unicode-bidi.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

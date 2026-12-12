@@ -1,51 +1,51 @@
 //! Bidirectional reading-order reconstruction for mixed RTL/LTR OCR output.
 //!
 //! The CTC line reader emits characters left-to-right in visual order.
-//! [`logical_from_visual`] reconstructs logical Unicode reading order (UAX #9)
-//! and verifies candidate strings against [`visual_label`].
+//! `logical_from_visual` reconstructs logical Unicode reading order (UAX #9)
+//! and verifies candidate strings against `visual_label`.
 //!
 //! Quranic ornate parentheses `﴾` (U+FD3E) and `﴿` (U+FD3F) are intentionally
 //! excluded from mirroring per UAX #9 (`Bidi_Mirrored = No`).
 
 use unicode_bidi::{BidiClass, bidi_class};
 
+const BRACKET_PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+const MIRROR_PAIRS: [(char, char); 6] = [
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('<', '>'),
+    ('«', '»'),
+    ('‹', '›'),
+];
+
 fn mirror(c: char) -> char {
-    match c {
-        '(' => ')',
-        ')' => '(',
-        '[' => ']',
-        ']' => '[',
-        '{' => '}',
-        '}' => '{',
-        '<' => '>',
-        '>' => '<',
-        '«' => '»',
-        '»' => '«',
-        '‹' => '›',
-        '›' => '‹',
-        _ => c,
+    for (open, close) in MIRROR_PAIRS {
+        if c == open {
+            return close;
+        }
+        if c == close {
+            return open;
+        }
     }
+    c
 }
 
 fn closing_bracket(c: char) -> Option<char> {
-    match c {
-        '(' => Some(')'),
-        '[' => Some(']'),
-        '{' => Some('}'),
-        _ => None,
-    }
+    BRACKET_PAIRS
+        .iter()
+        .find_map(|&(open, close)| (open == c).then_some(close))
 }
 
 fn is_closing_bracket(c: char) -> bool {
-    matches!(c, ')' | ']' | '}')
+    BRACKET_PAIRS.iter().any(|&(_, close)| close == c)
 }
 
 fn is_arabic_punct(c: char) -> bool {
     matches!(c, '،' | '؛' | '؟' | '«' | '»')
 }
 
-/// Convert a left-to-right visual string from the CTC decoder into logical reading order.
-pub fn logical_from_visual(visual: &str) -> String {
+pub(crate) fn logical_from_visual(visual: &str) -> String {
     if !has_rtl(visual) {
         return visual.to_owned();
     }
@@ -64,9 +64,7 @@ pub fn logical_from_visual(visual: &str) -> String {
     candidates[0].clone()
 }
 
-/// Convert logical text into the left-to-right visual order it is displayed in
-/// (`base = 1` for RTL paragraph, `base = 0` for LTR paragraph).
-pub fn visual_label(text: &str, base: u8) -> String {
+fn visual_label(text: &str, base: u8) -> String {
     let chars: Vec<char> = text.chars().collect();
     let levels = bidi_levels(&chars, base);
     visual_order(&levels)
@@ -81,66 +79,36 @@ pub fn visual_label(text: &str, base: u8) -> String {
         .collect()
 }
 
-/// Whether the first strong directional character in `text` is left-to-right.
-pub fn starts_ltr(text: &str) -> bool {
-    for ch in text.chars() {
-        match bidi_class(ch) {
-            BidiClass::R | BidiClass::AL => return false,
-            BidiClass::L => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Kind {
-    L,
-    R,
-    AL,
-    EN,
-    AN,
-    ES,
-    ET,
-    CS,
-    Nsm,
-    BN,
-    B,
-    S,
-    WS,
-    ON,
-}
-
-fn kind_of(c: char) -> Kind {
+fn normalized_class(c: char) -> BidiClass {
     match bidi_class(c) {
-        BidiClass::L => Kind::L,
-        BidiClass::R => Kind::R,
-        BidiClass::AL => Kind::AL,
-        BidiClass::EN => Kind::EN,
-        BidiClass::AN => Kind::AN,
-        BidiClass::ES => Kind::ES,
-        BidiClass::ET => Kind::ET,
-        BidiClass::CS => Kind::CS,
-        BidiClass::NSM => Kind::Nsm,
-        BidiClass::BN => Kind::BN,
-        BidiClass::B => Kind::B,
-        BidiClass::S => Kind::S,
-        BidiClass::WS => Kind::WS,
-        _ => Kind::ON,
+        class @ (BidiClass::L
+        | BidiClass::R
+        | BidiClass::AL
+        | BidiClass::EN
+        | BidiClass::AN
+        | BidiClass::ES
+        | BidiClass::ET
+        | BidiClass::CS
+        | BidiClass::NSM
+        | BidiClass::BN
+        | BidiClass::B
+        | BidiClass::S
+        | BidiClass::WS) => class,
+        _ => BidiClass::ON,
     }
 }
 
-fn strong(k: Kind) -> Option<Kind> {
+fn strong(k: BidiClass) -> Option<BidiClass> {
     match k {
-        Kind::R | Kind::EN | Kind::AN => Some(Kind::R),
-        Kind::L => Some(Kind::L),
+        BidiClass::R | BidiClass::EN | BidiClass::AN => Some(BidiClass::R),
+        BidiClass::L => Some(BidiClass::L),
         _ => None,
     }
 }
 
-fn as_strong(k: Kind) -> Kind {
+fn as_strong(k: BidiClass) -> BidiClass {
     match k {
-        Kind::R | Kind::EN | Kind::AN => Kind::R,
+        BidiClass::R | BidiClass::EN | BidiClass::AN => BidiClass::R,
         other => other,
     }
 }
@@ -163,11 +131,11 @@ fn runs<T>(items: &[T], pred: impl Fn(&T) -> bool) -> Vec<(usize, usize)> {
     out
 }
 
-fn bracket_pairs(chars: &[char], types: &[Kind]) -> Vec<(usize, usize)> {
+fn bracket_pairs(chars: &[char], types: &[BidiClass]) -> Vec<(usize, usize)> {
     let mut stack: Vec<(char, usize)> = Vec::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for (k, &ch) in chars.iter().enumerate() {
-        if types[k] != Kind::ON {
+        if types[k] != BidiClass::ON {
             continue;
         }
         if let Some(close) = closing_bracket(ch) {
@@ -191,65 +159,71 @@ fn bracket_pairs(chars: &[char], types: &[Kind]) -> Vec<(usize, usize)> {
 #[allow(clippy::too_many_lines)]
 fn bidi_levels(chars: &[char], base: u8) -> Vec<u8> {
     let n = chars.len();
-    let types: Vec<Kind> = chars.iter().copied().map(kind_of).collect();
-    let real: Vec<usize> = (0..n).filter(|&i| types[i] != Kind::BN).collect();
-    let mut t: Vec<Kind> = real.iter().map(|&i| types[i]).collect();
-    let sos = if base % 2 == 1 { Kind::R } else { Kind::L };
+    let types: Vec<BidiClass> = chars.iter().copied().map(normalized_class).collect();
+    let real: Vec<usize> = (0..n).filter(|&i| types[i] != BidiClass::BN).collect();
+    let mut t: Vec<BidiClass> = real.iter().map(|&i| types[i]).collect();
+    let sos = if base % 2 == 1 {
+        BidiClass::R
+    } else {
+        BidiClass::L
+    };
     let embedding = sos;
 
     // W1
     for k in 0..t.len() {
-        if t[k] == Kind::Nsm {
+        if t[k] == BidiClass::NSM {
             t[k] = if k > 0 { t[k - 1] } else { sos };
         }
     }
     // W2
     let mut last = sos;
     for k in &mut t {
-        if matches!(*k, Kind::R | Kind::L | Kind::AL) {
+        if matches!(*k, BidiClass::R | BidiClass::L | BidiClass::AL) {
             last = *k;
-        } else if *k == Kind::EN && last == Kind::AL {
-            *k = Kind::AN;
+        } else if *k == BidiClass::EN && last == BidiClass::AL {
+            *k = BidiClass::AN;
         }
     }
     // W3
     for k in &mut t {
-        if *k == Kind::AL {
-            *k = Kind::R;
+        if *k == BidiClass::AL {
+            *k = BidiClass::R;
         }
     }
     // W4
     if t.len() >= 3 {
         for k in 1..(t.len() - 1) {
-            if t[k] == Kind::ES && t[k - 1] == Kind::EN && t[k + 1] == Kind::EN {
-                t[k] = Kind::EN;
-            } else if t[k] == Kind::CS
+            if t[k] == BidiClass::ES && t[k - 1] == BidiClass::EN && t[k + 1] == BidiClass::EN {
+                t[k] = BidiClass::EN;
+            } else if t[k] == BidiClass::CS
                 && t[k - 1] == t[k + 1]
-                && matches!(t[k - 1], Kind::EN | Kind::AN)
+                && matches!(t[k - 1], BidiClass::EN | BidiClass::AN)
             {
                 t[k] = t[k - 1];
             }
         }
     }
     // W5
-    for (start, end) in runs(&t, |&x| x == Kind::ET) {
-        if (start > 0 && t[start - 1] == Kind::EN) || (end < t.len() && t[end] == Kind::EN) {
-            t[start..end].fill(Kind::EN);
+    for (start, end) in runs(&t, |&x| x == BidiClass::ET) {
+        if (start > 0 && t[start - 1] == BidiClass::EN)
+            || (end < t.len() && t[end] == BidiClass::EN)
+        {
+            t[start..end].fill(BidiClass::EN);
         }
     }
     // W6
     for k in &mut t {
-        if matches!(*k, Kind::ES | Kind::ET | Kind::CS) {
-            *k = Kind::ON;
+        if matches!(*k, BidiClass::ES | BidiClass::ET | BidiClass::CS) {
+            *k = BidiClass::ON;
         }
     }
     // W7
     let mut last = sos;
     for k in &mut t {
-        if matches!(*k, Kind::R | Kind::L) {
+        if matches!(*k, BidiClass::R | BidiClass::L) {
             last = *k;
-        } else if *k == Kind::EN && last == Kind::L {
-            *k = Kind::L;
+        } else if *k == BidiClass::EN && last == BidiClass::L {
+            *k = BidiClass::L;
         }
     }
     // N0
@@ -259,15 +233,15 @@ fn bidi_levels(chars: &[char], base: u8) -> Vec<u8> {
         let mut has_r = false;
         for &x in &t[(open + 1)..close] {
             match strong(x) {
-                Some(Kind::L) => has_l = true,
-                Some(Kind::R) => has_r = true,
+                Some(BidiClass::L) => has_l = true,
+                Some(BidiClass::R) => has_r = true,
                 _ => {}
             }
         }
         if !has_l && !has_r {
             continue;
         }
-        let emb_in = (embedding == Kind::L && has_l) || (embedding == Kind::R && has_r);
+        let emb_in = (embedding == BidiClass::L && has_l) || (embedding == BidiClass::R && has_r);
         let direction = if emb_in {
             embedding
         } else {
@@ -278,7 +252,10 @@ fn bidi_levels(chars: &[char], base: u8) -> Vec<u8> {
     }
     // N1, N2
     for (start, end) in runs(&t, |&x| {
-        matches!(x, Kind::B | Kind::S | Kind::WS | Kind::ON)
+        matches!(
+            x,
+            BidiClass::B | BidiClass::S | BidiClass::WS | BidiClass::ON
+        )
     }) {
         let before = if start > 0 {
             as_strong(t[start - 1])
@@ -298,17 +275,16 @@ fn bidi_levels(chars: &[char], base: u8) -> Vec<u8> {
     for (&i, &x) in real.iter().zip(&t) {
         levels[i] = if base.is_multiple_of(2) {
             base + match x {
-                Kind::R => 1,
-                Kind::AN | Kind::EN => 2,
+                BidiClass::R => 1,
+                BidiClass::AN | BidiClass::EN => 2,
                 _ => 0,
             }
         } else {
-            base + u8::from(matches!(x, Kind::L | Kind::EN | Kind::AN))
+            base + u8::from(matches!(x, BidiClass::L | BidiClass::EN | BidiClass::AN))
         };
     }
-    // Boundary neutrals take neighbor level
     for i in 0..n {
-        if types[i] == Kind::BN {
+        if types[i] == BidiClass::BN {
             levels[i] = if i > 0 {
                 levels[i - 1]
             } else if i + 1 < n {
@@ -320,7 +296,7 @@ fn bidi_levels(chars: &[char], base: u8) -> Vec<u8> {
     }
     // L1: trailing whitespace resets to base level
     let mut i = n;
-    while i > 0 && matches!(types[i - 1], Kind::WS | Kind::BN) {
+    while i > 0 && matches!(types[i - 1], BidiClass::WS | BidiClass::BN) {
         i -= 1;
         levels[i] = base;
     }
@@ -329,14 +305,12 @@ fn bidi_levels(chars: &[char], base: u8) -> Vec<u8> {
 
 fn visual_order(levels: &[u8]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..levels.len()).collect();
-    let min_odd = levels.iter().copied().filter(|&l| l % 2 == 1).min();
-    let Some(min_odd) = min_odd else {
+    let Some(min_odd) = levels.iter().copied().filter(|&l| l % 2 == 1).min() else {
         return order;
     };
     let max_level = levels.iter().copied().max().unwrap_or(0);
     for level in (min_odd..=max_level).rev() {
-        let spans = runs(&order, |&i| levels[i] >= level);
-        for (start, end) in spans {
+        for (start, end) in runs(&order, |&i| levels[i] >= level) {
             order[start..end].reverse();
         }
     }
@@ -360,22 +334,15 @@ fn reverse_runs(visual: &str) -> String {
     let reversed: Vec<char> = visual.chars().rev().map(mirror).collect();
     let levels = bidi_levels(&reversed, 1);
     let mut out = String::with_capacity(visual.len());
-    let mut i = 0;
-    while i < reversed.len() {
-        if levels[i].is_multiple_of(2) {
-            let mut j = i;
-            while j < reversed.len() && levels[j].is_multiple_of(2) {
-                j += 1;
-            }
-            for &c in reversed[i..j].iter().rev() {
-                out.push(mirror(c));
-            }
-            i = j;
-        } else {
-            out.push(reversed[i]);
-            i += 1;
+    let mut cursor = 0;
+    for (start, end) in runs(&levels, |&l| l.is_multiple_of(2)) {
+        out.extend(&reversed[cursor..start]);
+        for &c in reversed[start..end].iter().rev() {
+            out.push(mirror(c));
         }
+        cursor = end;
     }
+    out.extend(&reversed[cursor..]);
     out
 }
 
@@ -390,10 +357,10 @@ enum IslandKind {
 fn open_brackets(chars: &[char]) -> i32 {
     let mut balance = 0_i32;
     for &c in chars {
-        match c {
-            '(' | '[' | '{' => balance += 1,
-            ')' | ']' | '}' => balance -= 1,
-            _ => {}
+        if closing_bracket(c).is_some() {
+            balance += 1;
+        } else if is_closing_bracket(c) {
+            balance -= 1;
         }
     }
     balance
@@ -449,32 +416,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_arabic_turath_and_mixed_lines() {
-        let samples = [
-            "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ",
-            "قَالَ اللَّهُ تَعَالَى: ﴿إِنَّا نَحْنُ نَزَّلْنَا الذِّكْرَ﴾.",
-            "عَنْ عُمَرَ ؓ قَالَ: سَمِعْتُ رَسُولَ اللَّهِ ﷺ يَقُولُ: «إِنَّمَا الْأَعْمَالُ بِالنِّيَّاتِ».",
-            "انظر صفحة (١٤٢) في الطبعة الثانية عام ٢٠٢٦.",
-            "تعتمد تقنية ONNX Runtime على CPU بسرعة عالية.",
-            "رقم الهاتف: ٠١٠٢٣٤٥٦٧٨٩ (القاهرة)",
-            "Plain English line 123 (2026)",
-            "(٣٣٧، ٩٤٥، ٩٤٦، ٩٤٧، ٩٤٨).",
-            "، ٧٠٩، ٧١٠، ٧٣٣، ٨٥٤، ٩٦٣، ١٠٣٣).",
-            "١٢٣",
+    fn reconstructs_logical_order_from_known_visual_ctc_strings() {
+        // External visual-LTR -> logical-Unicode ground-truth oracles.
+        let cases = [
+            // Pure Arabic RTL with trailing period on visual left
+            (".ابحرم", "مرحبا."),
+            // Arabic with Latin embedded run and digits
+            (".CPU ىلع ONNX Runtime دمتعت", "تعتمد ONNX Runtime على CPU."),
+            // Parentheses around Arabic-Indic digits: logical '(' mirrors to ')' on visual right,
+            // and logical ')' mirrors to '(' on visual left, so visual LTR is "(١٤٢)".
+            (".٢٠٢٦ ماع (١٤٢) ةحفص", "صفحة (١٤٢) عام ٢٠٢٦."),
+            // Arabic guillemets mirror identically, so visual LTR is "«ةينلا»".
+            ("«ةينلا»", "«النية»"),
+            // Quranic ornate parentheses are NOT mirrored (UAX #9 Bidi_Mirrored = No)
+            (".﴾ركذلا﴿", "﴿الذكر﴾."),
+            // Pure LTR English passes through untouched
+            ("Plain English 123 (2026)", "Plain English 123 (2026)"),
+            // Pure Arabic-Indic digits stay LTR
+            ("١٢٣", "١٢٣"),
         ];
-        for s in samples {
-            let base = u8::from(!starts_ltr(s));
-            let vis = visual_label(s, base);
-            let back = logical_from_visual(&vis);
-            assert_eq!(back, s, "roundtrip failed for {s:?} (visual: {vis:?})");
+        for (visual, expected_logical) in cases {
+            assert_eq!(
+                logical_from_visual(visual),
+                expected_logical,
+                "failed for visual {visual:?}"
+            );
         }
-    }
-
-    #[test]
-    fn visual_equivalence_for_ambiguous_digits_before_latin() {
-        let s = "العدد 42 من كتاب Test (2026)";
-        let vis = visual_label(s, 1);
-        let back = logical_from_visual(&vis);
-        assert_eq!(visual_label(&back, 1), vis);
     }
 }

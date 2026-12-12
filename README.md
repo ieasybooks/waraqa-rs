@@ -13,7 +13,7 @@ use std::path::Path;
 use waraqa::{InferenceOptions, Model, Waraqa, models};
 
 let model_dir = models::ensure(Model::V1, Path::new("/tmp/waraqa-cache"))?;
-let mut ocr = Waraqa::load(Model::V1, &model_dir, InferenceOptions::default())?;
+let mut ocr = Waraqa::load(Model::V1, &model_dir, &InferenceOptions::default())?;
 let image = image::open("page.png")?;
 let page = ocr.recognize_page(&image)?;
 println!("{}", page.text());

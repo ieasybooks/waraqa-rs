@@ -1,7 +1,8 @@
 //! Synchronous CPU OCR inference for Arabic text lines and full book pages.
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use image::{DynamicImage, GrayImage};
 use ort::environment::Environment;
@@ -14,26 +15,23 @@ use crate::error::{Error, Result};
 use crate::models::{LINES_FILE, Model};
 use crate::order::{Box2D, order_lines};
 use crate::preprocess::{
-    DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH, line_crop, line_crops, normalize_contrast,
-    rotate_ccw_90, rotate_cw_90, scale_to_height, to_gray,
+    DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH, WIDTH_STRIDE, line_crop, normalize_contrast,
+    prepare_line_crops, scale_to_height, to_gray,
 };
 use crate::runtime;
-use crate::text_lines::{DbSettings, detect_lines};
+use crate::text_lines::LineDetector;
 
 const BATCH_PIXELS: usize = 64 * 1024;
 const PAD_RIGHT: usize = 16;
 
-/// Configuration options for loading a [`Waraqa`] CPU session.
+/// Configuration options for a [`Waraqa`] CPU session.
 #[derive(Clone, Debug)]
 pub struct InferenceOptions {
     /// CPU intra-op threads per session (must be `>= 1`; default `1`).
     pub threads: usize,
-    /// Optional explicit path to `libonnxruntime.so` / `.dylib` / `.dll`.
-    /// Must be `None` when calling [`Waraqa::load_with_environment`].
-    pub runtime_path: Option<PathBuf>,
-    /// Whether to load the `DBNet` text-line detector (`lines.onnx`) for full-page OCR.
+    /// Load the `DBNet` text-line detector (`lines.onnx`) required for full-page OCR.
     pub load_line_detector: bool,
-    /// Automatically detect and correct 90°/270° sideways pages during full-page OCR.
+    /// Detect and correct 90°/270° sideways pages during full-page OCR.
     pub auto_orient: bool,
 }
 
@@ -41,7 +39,6 @@ impl Default for InferenceOptions {
     fn default() -> Self {
         Self {
             threads: 1,
-            runtime_path: None,
             load_line_detector: true,
             auto_orient: true,
         }
@@ -49,30 +46,30 @@ impl Default for InferenceOptions {
 }
 
 impl InferenceOptions {
-    fn validate(&self, allow_runtime_path: bool) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if self.threads == 0 || i32::try_from(self.threads).is_err() {
             return Err(Error::InvalidInput(
                 "threads must be between 1 and 2147483647".into(),
             ));
         }
-        if !allow_runtime_path && self.runtime_path.is_some() {
-            return Err(Error::InvalidInput(
-                "runtime_path must be None when using load_with_environment".into(),
-            ));
-        }
-        if self
-            .runtime_path
-            .as_ref()
-            .is_some_and(|p| p.as_os_str().is_empty())
-        {
-            return Err(Error::InvalidInput("runtime_path must not be empty".into()));
-        }
         Ok(())
     }
 }
 
+/// How [`Waraqa::recognize_line`] and [`Waraqa::recognize_lines`] crop input line images.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LineCrop {
+    /// Keep the input crop as-is with gentle contrast normalization only.
+    None,
+    /// Auto-crop margins around the main text line without splitting into multiple lines.
+    Single,
+    /// Auto-crop margins and split short multi-line snippets into individual lines.
+    #[default]
+    AutoSplit,
+}
+
 /// Output of reading a single text line (or cropped snippet).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recognition {
     /// Text in logical Unicode reading order.
     pub text: String,
@@ -129,43 +126,49 @@ pub struct PageProgress {
     pub total: usize,
 }
 
-/// Reusable, synchronous CPU OCR engine holding the Waraqa reader and `DBNet` line detector.
+/// Reusable, synchronous CPU OCR engine holding the Waraqa reader and optional `DBNet` detector.
 pub struct Waraqa {
     reader: Session,
-    lines: Option<(Session, String)>,
+    lines: Option<LineDetector>,
     alphabet: Vec<String>,
     line_height: usize,
     max_width: usize,
     version: String,
     auto_orient: bool,
-    db_settings: DbSettings,
 }
 
 impl Waraqa {
-    /// Load local ONNX files from `model_dir` without downloading.
-    ///
-    /// Expects `<model_dir>/<v1.onnx|v1-int8.onnx>` and (when `options.load_line_detector` is
-    /// true) `<model_dir>/lines.onnx`. Call [`crate::models::verify`] beforehand to validate
-    /// pinned sizes and SHA-256 hashes.
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn load(model: Model, model_dir: &Path, options: InferenceOptions) -> Result<Self> {
-        options.validate(true)?;
-        let env = runtime::environment(&options)?;
-        Self::load_inner(model, model_dir, &options, &env)
+    /// Load local ONNX files from `model_dir` without downloading, discovering ONNX Runtime
+    /// from `ORT_DYLIB_PATH`, beside the executable, or the platform loader.
+    pub fn load(model: Model, model_dir: &Path, options: &InferenceOptions) -> Result<Self> {
+        options.validate()?;
+        let env = runtime::environment(None)?;
+        Self::load_inner(model, model_dir, options, &env)
+    }
+
+    /// Load local ONNX files from `model_dir` using an explicit ONNX Runtime shared library path.
+    pub fn load_with_runtime(
+        model: Model,
+        model_dir: &Path,
+        runtime_path: &Path,
+        options: &InferenceOptions,
+    ) -> Result<Self> {
+        options.validate()?;
+        let env = runtime::environment(Some(runtime_path))?;
+        Self::load_inner(model, model_dir, options, &env)
     }
 
     /// Load local ONNX files using an existing process-wide [`ort::environment::Environment`].
     ///
     /// Use this when the host process also loads other `ort` crates (such as `tashkeel`).
-    #[allow(clippy::needless_pass_by_value)]
     pub fn load_with_environment(
         model: Model,
         model_dir: &Path,
-        options: InferenceOptions,
+        options: &InferenceOptions,
         environment: &Environment,
     ) -> Result<Self> {
-        options.validate(false)?;
-        Self::load_inner(model, model_dir, &options, environment)
+        options.validate()?;
+        Self::load_inner(model, model_dir, options, environment)
     }
 
     fn load_inner(
@@ -197,32 +200,20 @@ impl Waraqa {
         let version = meta
             .custom("version")
             .unwrap_or_else(|| model.as_str().to_owned());
-        let line_height = meta
-            .custom("line_height")
-            .and_then(|v| v.parse::<usize>().ok())
+        let line_height = parse_meta_usize(meta.custom("line_height"), "line_height", 1)
+            .transpose()?
             .unwrap_or(DEFAULT_LINE_HEIGHT);
-        let max_width = meta
-            .custom("max_width")
-            .and_then(|v| v.parse::<usize>().ok())
+        let max_width = parse_meta_usize(meta.custom("max_width"), "max_width", 8)
+            .transpose()?
             .unwrap_or(DEFAULT_MAX_WIDTH);
         drop(meta);
 
         let lines = if options.load_line_detector {
-            let lines_path = model_dir.join(LINES_FILE.name);
-            if !lines_path.is_file() {
-                return Err(Error::Model(format!(
-                    "missing line detector file {}",
-                    lines_path.display()
-                )));
-            }
-            let session = runtime::build_session(environment, &lines_path, options.threads)?;
-            let input_name = session
-                .inputs()
-                .first()
-                .ok_or_else(|| Error::Model("line detector has no inputs".into()))?
-                .name()
-                .to_owned();
-            Some((session, input_name))
+            Some(LineDetector::load(
+                environment,
+                &model_dir.join(LINES_FILE.name),
+                options.threads,
+            )?)
         } else {
             None
         };
@@ -235,7 +226,6 @@ impl Waraqa {
             max_width,
             version,
             auto_orient: options.auto_orient,
-            db_settings: DbSettings::default(),
         })
     }
 
@@ -249,46 +239,33 @@ impl Waraqa {
         self.line_height
     }
 
-    /// Read a single text-line image (or short multi-line crop when `split = true`).
-    pub fn recognize_line(
-        &mut self,
-        image: &DynamicImage,
-        crop: bool,
-        split: bool,
-    ) -> Result<Recognition> {
-        let mut results = self.recognize_lines(std::slice::from_ref(image), crop, split)?;
-        Ok(results.pop().unwrap_or(Recognition {
-            text: String::new(),
-            visual: String::new(),
-            confidence: 0.0,
-        }))
+    /// Read a single text-line image (or short multi-line snippet).
+    pub fn recognize_line(&mut self, image: &DynamicImage, crop: LineCrop) -> Result<Recognition> {
+        let mut results = self.recognize_lines(std::slice::from_ref(image), crop)?;
+        Ok(results.pop().unwrap_or_default())
     }
 
     /// Read a batch of text-line images with width-sorted dynamic batching.
     pub fn recognize_lines(
         &mut self,
         images: &[DynamicImage],
-        crop: bool,
-        split: bool,
+        crop: LineCrop,
     ) -> Result<Vec<Recognition>> {
         let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(images.len());
         let mut inputs: Vec<(usize, Vec<f32>)> = Vec::new();
         for image in images {
             let gray = to_gray(image);
-            let crops = if crop {
-                let db_settings = self.db_settings;
-                if let Some((ref mut lines_session, ref input_name)) = self.lines
-                    && split
-                {
-                    let name = input_name.clone();
-                    let mut detect_fn =
-                        |g: &GrayImage| detect_lines(lines_session, &name, g, db_settings);
-                    line_crops(&gray, split, Some(&mut detect_fn))?
-                } else {
-                    line_crops(&gray, split, None)?
+            let crops = match crop {
+                LineCrop::None => vec![normalize_contrast(&gray)],
+                LineCrop::Single => prepare_line_crops(&gray).finish(false, None),
+                LineCrop::AutoSplit => {
+                    let prepared = prepare_line_crops(&gray);
+                    let detected = match (self.lines.as_mut(), prepared.detection_image()) {
+                        (Some(detector), Some(img)) => Some(detector.detect(img)?),
+                        _ => None,
+                    };
+                    prepared.finish(true, detected.as_deref())
                 }
-            } else {
-                vec![normalize_contrast(&gray, true)]
             };
             let start = inputs.len();
             for c in &crops {
@@ -307,11 +284,7 @@ impl Waraqa {
             let parts: Vec<&Recognition> =
                 decoded[g].iter().filter(|r| !r.text.is_empty()).collect();
             if parts.is_empty() {
-                out.push(Recognition {
-                    text: String::new(),
-                    visual: String::new(),
-                    confidence: 0.0,
-                });
+                out.push(Recognition::default());
             } else {
                 let text = parts
                     .iter()
@@ -323,11 +296,12 @@ impl Waraqa {
                     .map(|r| r.visual.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                let conf = parts.iter().map(|r| r.confidence).sum::<f32>() / parts.len() as f32;
+                let confidence =
+                    parts.iter().map(|r| r.confidence).sum::<f32>() / parts.len() as f32;
                 out.push(Recognition {
                     text,
                     visual,
-                    confidence: conf,
+                    confidence,
                 });
             }
         }
@@ -338,22 +312,11 @@ impl Waraqa {
     /// and recognize an entire scanned page.
     pub fn recognize_page(&mut self, image: &DynamicImage) -> Result<PageResult> {
         let gray = to_gray(image);
-        self.recognize_gray_page(&gray)
-    }
-
-    /// Recognize a grayscale page directly.
-    pub fn recognize_gray_page(&mut self, gray: &GrayImage) -> Result<PageResult> {
-        if self.lines.is_none() {
-            return Err(Error::InvalidInput(
-                "full-page OCR requires load_line_detector = true (lines.onnx)".into(),
-            ));
-        }
-
         let (oriented, boxes, rotation) = if self.auto_orient {
-            self.auto_orient_page(gray)?
+            self.auto_orient_page(&gray)?
         } else {
-            let boxes = self.detect_page_lines(gray)?;
-            (gray.clone(), boxes, 0_u16)
+            let boxes = self.detect_page_lines(&gray)?;
+            (Cow::Borrowed(&gray), boxes, 0_u16)
         };
 
         let (w, h) = oriented.dimensions();
@@ -367,14 +330,7 @@ impl Waraqa {
         }
 
         let order = order_lines(&boxes, w as f32, h as f32);
-        let inputs: Vec<(usize, Vec<f32>)> = order
-            .iter()
-            .map(|&idx| {
-                let crop = line_crop(&oriented, boxes[idx], &boxes);
-                let norm = normalize_contrast(&crop, true);
-                scale_to_height(&norm, self.line_height, self.max_width)
-            })
-            .collect();
+        let inputs = self.preprocess_boxes(&oriented, &boxes, &order);
         let reads = self.recognize_preprocessed(&inputs)?;
 
         let lines = order
@@ -420,23 +376,39 @@ impl Waraqa {
     }
 
     fn detect_page_lines(&mut self, gray: &GrayImage) -> Result<Vec<Box2D>> {
-        let db = self.db_settings;
-        let Some((ref mut session, ref input_name)) = self.lines else {
-            return Err(Error::InvalidInput("line detector is not loaded".into()));
+        let Some(detector) = self.lines.as_mut() else {
+            return Err(Error::InvalidInput(
+                "full-page OCR requires load_line_detector = true (lines.onnx)".into(),
+            ));
         };
-        let name = input_name.clone();
-        detect_lines(session, &name, gray, db)
+        detector.detect(gray)
     }
 
-    fn auto_orient_page(&mut self, gray: &GrayImage) -> Result<(GrayImage, Vec<Box2D>, u16)> {
-        let boxes = self.detect_page_lines(gray)?;
-        let mut ratios: Vec<f32> = boxes
+    fn preprocess_boxes(
+        &self,
+        img: &GrayImage,
+        all_boxes: &[Box2D],
+        indices: &[usize],
+    ) -> Vec<(usize, Vec<f32>)> {
+        indices
             .iter()
-            .map(|b| b.width() / b.height().max(1.0))
-            .collect();
+            .map(|&idx| {
+                let crop = line_crop(img, all_boxes[idx], all_boxes);
+                let norm = normalize_contrast(&crop);
+                scale_to_height(&norm, self.line_height, self.max_width)
+            })
+            .collect()
+    }
+
+    fn auto_orient_page<'a>(
+        &mut self,
+        gray: &'a GrayImage,
+    ) -> Result<(Cow<'a, GrayImage>, Vec<Box2D>, u16)> {
+        let boxes = self.detect_page_lines(gray)?;
+        let mut ratios: Vec<f32> = boxes.iter().map(|b| b.aspect_ratio()).collect();
         let tall_vertical = boxes
             .iter()
-            .any(|b| b.height() >= 120.0 && b.width() / b.height().max(1.0) < 0.25);
+            .any(|b| b.height() >= 120.0 && b.aspect_ratio() < 0.25);
         ratios.sort_by(f32::total_cmp);
         let median_ratio = ratios.get(ratios.len() / 2).copied();
         let ink_share = gray.as_raw().iter().filter(|&&v| v < 200).count() as f32
@@ -445,23 +417,26 @@ impl Waraqa {
             || median_ratio.is_some_and(|m| m < 0.85)
             || (boxes.len() <= 2 && ink_share > 0.015);
         if !suspicious {
-            return Ok((gray.clone(), boxes, 0));
+            return Ok((Cow::Borrowed(gray), boxes, 0));
         }
 
         let base_score = self.probe_orientation(gray, &boxes)?;
-        let mut best_gray = gray.clone();
+        let mut best_gray: Cow<'a, GrayImage> = Cow::Borrowed(gray);
         let mut best_boxes = boxes;
         let mut best_angle = 0_u16;
         let mut best_score = base_score;
 
-        for (angle, rot) in [(90_u16, rotate_ccw_90(gray)), (270_u16, rotate_cw_90(gray))] {
+        // `image::imageops::rotate270` is 90° CCW (`PIL.Image.ROTATE_90`) and `rotate90` is 270° CCW.
+        for angle in [90_u16, 270_u16] {
+            let rot = if angle == 90 {
+                image::imageops::rotate270(gray)
+            } else {
+                image::imageops::rotate90(gray)
+            };
             let rb = self.detect_page_lines(&rot)?;
-            if !rb.iter().any(|b| b.width() / b.height().max(1.0) >= 1.2) {
-                continue;
-            }
             let sc = self.probe_orientation(&rot, &rb)?;
             if sc >= 6.0 && sc > best_score && (base_score == 0.0 || sc > 1.5 * base_score) {
-                best_gray = rot;
+                best_gray = Cow::Owned(rot);
                 best_boxes = rb;
                 best_angle = angle;
                 best_score = sc;
@@ -471,24 +446,17 @@ impl Waraqa {
     }
 
     fn probe_orientation(&mut self, img: &GrayImage, boxes: &[Box2D]) -> Result<f32> {
-        let mut horiz: Vec<Box2D> = boxes
+        let mut horiz: Vec<usize> = boxes
             .iter()
-            .copied()
-            .filter(|b| b.width() / b.height().max(1.0) >= 1.2)
+            .enumerate()
+            .filter_map(|(i, b)| (b.aspect_ratio() >= 1.2).then_some(i))
             .collect();
         if horiz.is_empty() {
             return Ok(0.0);
         }
-        horiz.sort_by(|a, b| b.width().total_cmp(&a.width()));
+        horiz.sort_by(|&a, &b| boxes[b].width().total_cmp(&boxes[a].width()));
         horiz.truncate(5);
-        let inputs: Vec<(usize, Vec<f32>)> = horiz
-            .iter()
-            .map(|&b| {
-                let crop = line_crop(img, b, boxes);
-                let norm = normalize_contrast(&crop, true);
-                scale_to_height(&norm, self.line_height, self.max_width)
-            })
-            .collect();
+        let inputs = self.preprocess_boxes(img, boxes, &horiz);
         let reads = self.recognize_preprocessed(&inputs)?;
         Ok(reads
             .iter()
@@ -497,14 +465,7 @@ impl Waraqa {
     }
 
     fn recognize_preprocessed(&mut self, inputs: &[(usize, Vec<f32>)]) -> Result<Vec<Recognition>> {
-        let mut results = vec![
-            Recognition {
-                text: String::new(),
-                visual: String::new(),
-                confidence: 0.0,
-            };
-            inputs.len()
-        ];
+        let mut results = vec![Recognition::default(); inputs.len()];
         if inputs.is_empty() {
             return Ok(results);
         }
@@ -533,7 +494,7 @@ impl Waraqa {
     ) -> Result<()> {
         let bsz = batch.len();
         let max_w = batch.iter().map(|&i| inputs[i].0).max().unwrap_or(8);
-        let width = round_up(max_w + PAD_RIGHT, 4);
+        let width = round_up(max_w + PAD_RIGHT, WIDTH_STRIDE);
         let h = self.line_height;
         let mut x_buf = vec![0.0_f32; bsz * h * width];
         let mut widths = Vec::with_capacity(bsz);
@@ -571,6 +532,12 @@ impl Waraqa {
                 "unexpected reader logprobs shape: {lp_shape:?}"
             )));
         }
+        if lengths.len() != bsz {
+            return Err(Error::Inference(format!(
+                "unexpected reader lengths count {}; expected {bsz}",
+                lengths.len()
+            )));
+        }
         let steps = lp_shape[1] as usize;
         let classes = lp_shape[2] as usize;
         if classes != self.alphabet.len() + 1 {
@@ -599,6 +566,20 @@ impl Waraqa {
         }
         Ok(())
     }
+}
+
+fn parse_meta_usize(raw: Option<String>, key: &str, min: usize) -> Option<Result<usize>> {
+    raw.map(|value| {
+        let parsed = value
+            .parse::<usize>()
+            .map_err(|_| Error::Model(format!("invalid '{key}' metadata: {value:?}")))?;
+        if parsed < min {
+            return Err(Error::Model(format!(
+                "metadata '{key}' must be at least {min}, got {parsed}"
+            )));
+        }
+        Ok(parsed)
+    })
 }
 
 fn ctc_decode(
@@ -638,4 +619,82 @@ fn ctc_decode(
 
 const fn round_up(n: usize, multiple: usize) -> usize {
     n.div_ceil(multiple) * multiple
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctc_decode_collapses_repeats_keeps_peak_confidence_and_splits_on_blank() {
+        let alphabet: Vec<String> = ["ا", "ب"].into_iter().map(str::to_owned).collect();
+        let classes = 3; // 0 = blank, 1 = ا, 2 = ب
+        // Frames: ا(0.5), ا(0.9), blank, ا(0.8), ب(0.7) -> "ااب" with peak confs [0.9, 0.8, 0.7]
+        let probs = [
+            [0.1_f32, 0.5, 0.1],
+            [0.1, 0.9, 0.1],
+            [0.95, 0.02, 0.02],
+            [0.05, 0.8, 0.05],
+            [0.05, 0.05, 0.7],
+        ];
+        let logprobs: Vec<f32> = probs.iter().flatten().map(|p| p.ln()).collect();
+        let (text, confs) = ctc_decode(&alphabet, &logprobs, probs.len(), classes);
+        assert_eq!(text, "ااب");
+        assert_eq!(confs.len(), 3);
+        assert!((confs[0] - 0.9).abs() < 1e-5);
+        assert!((confs[1] - 0.8).abs() < 1e-5);
+        assert!((confs[2] - 0.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn load_rejects_zero_threads_and_missing_runtime_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero_threads = InferenceOptions {
+            threads: 0,
+            ..InferenceOptions::default()
+        };
+        assert!(matches!(
+            Waraqa::load(Model::V1, dir.path(), &zero_threads),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Waraqa::load_with_runtime(
+                Model::V1,
+                dir.path(),
+                &dir.path().join("missing.so"),
+                &InferenceOptions::default(),
+            ),
+            Err(Error::Inference(_))
+        ));
+    }
+
+    #[test]
+    fn page_result_text_skips_blank_lines_and_trims() {
+        let page = PageResult {
+            width: 100,
+            height: 100,
+            rotation: 0,
+            lines: vec![
+                LineResult {
+                    bounds: Box2D::new(0.0, 0.0, 10.0, 10.0),
+                    text: "  السطر الأول  ".into(),
+                    visual: String::new(),
+                    confidence: 0.9,
+                },
+                LineResult {
+                    bounds: Box2D::new(0.0, 10.0, 10.0, 20.0),
+                    text: "   ".into(),
+                    visual: String::new(),
+                    confidence: 0.0,
+                },
+                LineResult {
+                    bounds: Box2D::new(0.0, 20.0, 10.0, 30.0),
+                    text: "السطر الثاني".into(),
+                    visual: String::new(),
+                    confidence: 0.9,
+                },
+            ],
+        };
+        assert_eq!(page.text(), "السطر الأول\nالسطر الثاني");
+    }
 }

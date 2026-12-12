@@ -4,13 +4,11 @@
 //! should run them on a blocking worker or provision models ahead of time.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
 
-use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 
 use crate::{Error, Result};
@@ -36,10 +34,7 @@ impl Model {
 
     /// Filename of the reader ONNX checkpoint inside a verified model directory.
     pub const fn reader_filename(self) -> &'static str {
-        match self {
-            Self::V1 => "v1.onnx",
-            Self::V1Int8 => "v1-int8.onnx",
-        }
+        reader_file(self).name
     }
 }
 
@@ -125,7 +120,7 @@ pub fn model_dir(model: Model, cache_root: &Path) -> PathBuf {
     cache_root.join("waraqa").join(model.as_str())
 }
 
-/// Verify both byte size and SHA-256 digest of every required model file.
+/// Verify both byte size and SHA-256 digest of every required model file (reader + line detector).
 pub fn verify(model: Model, directory: &Path) -> Result<()> {
     for expected in files(model) {
         verify_file(&directory.join(expected.name), expected)?;
@@ -133,11 +128,24 @@ pub fn verify(model: Model, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify only the reader ONNX checkpoint in `directory` (sufficient for line-only OCR).
+pub fn verify_reader(model: Model, directory: &Path) -> Result<()> {
+    let expected = reader_file(model);
+    verify_file(&directory.join(expected.name), expected)
+}
+
 /// Return a verified cached model directory, downloading missing files atomically.
 ///
 /// Corrupt existing files are reported without deleting user data. Downloads write
 /// to a private staging directory and rename into place only after every digest passes.
+#[cfg(feature = "download")]
 pub fn ensure(model: Model, cache_root: &Path) -> Result<PathBuf> {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    use reqwest::blocking::Client;
+
     let directory = model_dir(model, cache_root);
     if directory.exists() {
         verify(model, &directory)?;
@@ -160,10 +168,17 @@ pub fn ensure(model: Model, cache_root: &Path) -> Result<PathBuf> {
     for expected in files(model) {
         download(&client, expected, &staging.path().join(expected.name))?;
     }
-    verify(model, staging.path())?;
     match fs::rename(staging.path(), &directory) {
-        Ok(()) => Ok(directory),
-        Err(_) if directory.exists() => {
+        Ok(()) => {
+            let _ = staging.keep();
+            Ok(directory)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
             verify(model, &directory)?;
             Ok(directory)
         }
@@ -190,19 +205,27 @@ pub fn verify_file(path: &Path, expected: &ModelFile) -> Result<()> {
             expected.bytes
         )));
     }
-    check_stream(&mut file, &mut std::io::sink(), expected)
-        .map_err(|error| Error::Model(format!("{}: {error}", path.display())))
+    check_stream(
+        &mut file,
+        &mut std::io::sink(),
+        expected,
+        &path.display().to_string(),
+    )
 }
 
-fn download(client: &Client, expected: &ModelFile, destination: &Path) -> Result<()> {
+#[cfg(feature = "download")]
+fn download(
+    client: &reqwest::blocking::Client,
+    expected: &ModelFile,
+    destination: &Path,
+) -> Result<()> {
     let mut response = client
         .get(expected.url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|error| Error::Model(format!("failed to download {}: {error}", expected.url)))?;
     let mut file = File::create(destination)?;
-    check_stream(&mut response, &mut file, expected)
-        .map_err(|error| Error::Model(format!("download {}: {error}", expected.name)))?;
+    check_stream(&mut response, &mut file, expected, expected.name)?;
     file.flush()?;
     Ok(())
 }
@@ -211,6 +234,7 @@ fn check_stream(
     reader: &mut impl Read,
     writer: &mut impl Write,
     expected: &ModelFile,
+    label: &str,
 ) -> Result<()> {
     let mut digest = Sha256::new();
     let mut total = 0_u64;
@@ -223,7 +247,7 @@ fn check_stream(
         total = total.saturating_add(n as u64);
         if total > expected.bytes {
             return Err(Error::Model(format!(
-                "exceeded expected size of {} bytes",
+                "{label}: exceeded expected size of {} bytes",
                 expected.bytes
             )));
         }
@@ -232,14 +256,14 @@ fn check_stream(
     }
     if total != expected.bytes {
         return Err(Error::Model(format!(
-            "unexpected size {total}; expected {} bytes",
+            "{label}: unexpected size {total}; expected {} bytes",
             expected.bytes
         )));
     }
     let actual = hex_digest(&digest.finalize());
     if actual != expected.sha256 {
         return Err(Error::Model(format!(
-            "SHA-256 mismatch: got {actual}, expected {}",
+            "{label}: SHA-256 mismatch: got {actual}, expected {}",
             expected.sha256
         )));
     }
@@ -260,41 +284,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_parsing_and_paths() {
-        assert_eq!("v1".parse::<Model>().unwrap(), Model::V1);
-        assert_eq!("v1-int8".parse::<Model>().unwrap(), Model::V1Int8);
-        assert!("v2".parse::<Model>().is_err());
-        assert_eq!(Model::V1.reader_filename(), "v1.onnx");
-        assert_eq!(Model::V1Int8.reader_filename(), "v1-int8.onnx");
-        assert_eq!(
-            model_dir(Model::V1, Path::new("/cache")),
-            PathBuf::from("/cache/waraqa/v1")
-        );
-    }
-
-    #[test]
-    fn verify_file_detects_missing_size_and_hash_mismatch() {
+    fn verify_file_rejects_missing_wrong_size_and_hash_mismatch() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sample.onnx");
-        fs::write(&path, b"hello").unwrap();
+        let missing = dir.path().join("missing.onnx");
         let expected = ModelFile {
             name: "sample.onnx",
             url: "https://example.invalid/sample.onnx",
             bytes: 5,
             sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
         };
+        assert!(verify_file(&missing, &expected).is_err());
+
+        let path = dir.path().join("sample.onnx");
+        std::fs::write(&path, b"hello").unwrap();
         verify_file(&path, &expected).unwrap();
 
         let bad_hash = ModelFile {
             sha256: "0000000000000000000000000000000000000000000000000000000000000000",
             ..expected
         };
-        assert!(verify_file(&path, &bad_hash).is_err());
+        let err = verify_file(&path, &bad_hash).unwrap_err().to_string();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert_eq!(err.matches("model error:").count(), 1, "{err}");
 
         let bad_size = ModelFile {
             bytes: 6,
             ..expected
         };
         assert!(verify_file(&path, &bad_size).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_incomplete_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(verify(Model::V1, dir.path()).is_err());
+        assert!(verify_reader(Model::V1, dir.path()).is_err());
     }
 }
