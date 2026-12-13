@@ -2,12 +2,13 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, metadata::Orientation};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, metadata::Orientation};
 use waraqa::{InferenceOptions, LineCrop, Model, Waraqa, models};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -187,6 +188,105 @@ fn parse_args<I: IntoIterator<Item = OsString>>(iter: I) -> anyhow::Result<Actio
 const MAX_DECODE_SIDE: u32 = 65_536;
 const MAX_DECODE_PIXELS: u64 = 64_000_000;
 const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum encoded input size for decoders that read the full stream into a `Vec<u8>`
+/// (`JpegDecoder::new`), leaving headroom for `Vec` growth and decoded pixel buffers within
+/// `MAX_DECODE_BYTES`.
+const MAX_BUFFERED_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+
+struct BoundedFile {
+    file: fs::File,
+    max_bytes: u64,
+    pos: u64,
+}
+
+impl BoundedFile {
+    fn open(path: &Path, max_bytes: u64) -> anyhow::Result<(Self, u64)> {
+        let file =
+            fs::File::open(path).with_context(|| format!("opening image {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("inspecting image {}", path.display()))?;
+        let file_len = meta.len();
+        if meta.is_file() && file_len > max_bytes {
+            bail!(
+                "image {} encoded size {file_len} bytes exceeds memory limit of {max_bytes} bytes",
+                path.display()
+            );
+        }
+        Ok((
+            Self {
+                file,
+                max_bytes,
+                pos: 0,
+            },
+            file_len,
+        ))
+    }
+
+    fn tighten_limit(&mut self, path: &Path, limit: u64, file_len: u64) -> anyhow::Result<()> {
+        if file_len > limit {
+            bail!(
+                "image {} encoded size {file_len} bytes exceeds buffered input limit of {limit} bytes",
+                path.display()
+            );
+        }
+        self.max_bytes = self.max_bytes.min(limit);
+        if self.pos > self.max_bytes {
+            bail!(
+                "image {} read offset {} exceeds buffered input limit of {} bytes",
+                path.display(),
+                self.pos,
+                self.max_bytes
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Read for BoundedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.max_bytes.saturating_sub(self.pos);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            if self.file.read(&mut probe)? > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "encoded image size exceeds memory limit of {} bytes",
+                        self.max_bytes
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        let cap = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.file.read(&mut buf[..cap])?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for BoundedFile {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let next = self.file.seek(pos)?;
+        if next > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "encoded image seek offset {next} exceeds memory limit of {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.pos = next;
+        Ok(next)
+    }
+}
 
 fn orientation_requires_copy(orientation: Orientation) -> bool {
     matches!(
@@ -204,6 +304,7 @@ fn validate_decode_budget(
     height: u32,
     total_bytes: u64,
     orientation: Orientation,
+    retained_input_bytes: u64,
 ) -> anyhow::Result<()> {
     if width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE {
         bail!(
@@ -218,9 +319,10 @@ fn validate_decode_budget(
             path.display()
         );
     }
-    if total_bytes > MAX_DECODE_BYTES {
+    let decode_peak = total_bytes.saturating_add(retained_input_bytes);
+    if decode_peak > MAX_DECODE_BYTES {
         bail!(
-            "image {} decoded buffer size {total_bytes} bytes ({width}x{height}) exceeds memory limit of {MAX_DECODE_BYTES} bytes",
+            "image {} decoded buffer size {total_bytes} bytes plus {retained_input_bytes} buffered input bytes ({width}x{height}) exceeds memory limit of {MAX_DECODE_BYTES} bytes",
             path.display()
         );
     }
@@ -240,11 +342,19 @@ fn reserve_decoder_limits(
     path: &Path,
     decoder: &mut impl ImageDecoder,
     limits: &mut Limits,
+    retained_input_bytes: u64,
 ) -> anyhow::Result<Orientation> {
     let (width, height) = decoder.dimensions();
     let total_bytes = decoder.total_bytes();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    validate_decode_budget(path, width, height, total_bytes, orientation)?;
+    validate_decode_budget(
+        path,
+        width,
+        height,
+        total_bytes,
+        orientation,
+        retained_input_bytes,
+    )?;
     limits
         .reserve(total_bytes)
         .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
@@ -255,19 +365,37 @@ fn reserve_decoder_limits(
 }
 
 fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
-    let mut reader = ImageReader::open(path)
-        .with_context(|| format!("opening image {}", path.display()))?
+    let (bounded, file_len) = BoundedFile::open(path, MAX_DECODE_BYTES)?;
+    let mut reader = ImageReader::new(io::BufReader::new(bounded));
+    if let Ok(ext_format) = ImageFormat::from_path(path) {
+        reader.set_format(ext_format);
+    }
+    let mut reader = reader
         .with_guessed_format()
         .with_context(|| format!("detecting format of image {}", path.display()))?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
+    let retained_input_bytes = if reader.format() == Some(ImageFormat::Jpeg) {
+        let mut buf_reader = reader.into_inner();
+        buf_reader
+            .get_mut()
+            .tighten_limit(path, MAX_BUFFERED_INPUT_BYTES, file_len)?;
+        reader = ImageReader::with_format(buf_reader, ImageFormat::Jpeg);
+        limits
+            .reserve(file_len)
+            .with_context(|| format!("reserving encoded input buffer for {}", path.display()))?;
+        file_len
+    } else {
+        0
+    };
     reader.limits(limits.clone());
     let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
-    let orientation = reserve_decoder_limits(path, &mut decoder, &mut limits)?;
+    let orientation =
+        reserve_decoder_limits(path, &mut decoder, &mut limits, retained_input_bytes)?;
     let mut img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("reading pixels of {}", path.display()))?;
     img.apply_orientation(orientation);
@@ -683,6 +811,7 @@ mod tests {
                 8_000,
                 600 * 1024 * 1024,
                 Orientation::NoTransforms,
+                0,
             )
             .is_err()
         );
@@ -693,6 +822,7 @@ mod tests {
                 1,
                 70_000,
                 Orientation::NoTransforms,
+                0,
             )
             .is_err()
         );
@@ -702,6 +832,7 @@ mod tests {
             3_000,
             36_000_000,
             Orientation::NoTransforms,
+            0,
         )
         .unwrap();
     }
@@ -722,6 +853,7 @@ mod tests {
                 2_800,
                 336_000_000,
                 in_place,
+                0,
             )
             .unwrap();
         }
@@ -737,6 +869,7 @@ mod tests {
                 2_800,
                 336_000_000,
                 allocating,
+                0,
             )
             .unwrap_err();
             assert!(format!("{err:#}").contains("EXIF orientation"), "{err:#}");
@@ -748,6 +881,7 @@ mod tests {
             4_096,
             MAX_DECODE_BYTES / 2,
             Orientation::Rotate90,
+            0,
         )
         .unwrap();
         assert!(
@@ -757,6 +891,7 @@ mod tests {
                 4_096,
                 MAX_DECODE_BYTES / 2 + 1,
                 Orientation::Rotate90,
+                0,
             )
             .is_err()
         );
@@ -805,7 +940,7 @@ mod tests {
             scratch_bytes: 420_000_000,
             seen_remaining_alloc: None,
         };
-        let err = reserve_decoder_limits(Path::new("page16.tiff"), &mut decoder, &mut limits)
+        let err = reserve_decoder_limits(Path::new("page16.tiff"), &mut decoder, &mut limits, 0)
             .unwrap_err();
         assert_eq!(
             decoder.seen_remaining_alloc,
@@ -815,5 +950,72 @@ mod tests {
             format!("{err:#}").contains("applying decode limits"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn open_image_oriented_bounds_encoded_jpeg_and_accounts_for_retained_input() {
+        let dir = std::env::temp_dir().join(format!("waraqa-jpeg-bound-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid JPEG header padded past MAX_BUFFERED_INPUT_BYTES (130 MiB sparse) is rejected
+        //    before JpegDecoder buffers the stream.
+        let padded_jpg = dir.join("padded.jpg");
+        {
+            let mut f = fs::File::create(&padded_jpg).unwrap();
+            f.write_all(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
+            f.set_len(MAX_BUFFERED_INPUT_BYTES + 4096).unwrap();
+        }
+        let err = open_image_oriented(&padded_jpg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("buffered input limit"),
+            "{err:#}"
+        );
+
+        // 2. File exceeding MAX_DECODE_BYTES (544 MiB sparse) is rejected immediately on open.
+        let huge_jpg = dir.join("huge.jpg");
+        {
+            let mut f = fs::File::create(&huge_jpg).unwrap();
+            f.write_all(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
+            f.set_len(544 * 1024 * 1024).unwrap();
+        }
+        let err_huge = open_image_oriented(&huge_jpg).unwrap_err();
+        assert!(
+            format!("{err_huge:#}").contains("memory limit"),
+            "{err_huge:#}"
+        );
+
+        // 3. Retained buffered input bytes are counted alongside decoded output bytes.
+        validate_decode_budget(
+            Path::new("combo.jpg"),
+            10_000,
+            6_000,
+            400 * 1024 * 1024,
+            Orientation::NoTransforms,
+            100 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(
+            validate_decode_budget(
+                Path::new("combo_over.jpg"),
+                10_000,
+                6_000,
+                420 * 1024 * 1024,
+                Orientation::NoTransforms,
+                100 * 1024 * 1024,
+            )
+            .is_err()
+        );
+
+        // 4. BoundedFile caps reads even if a file grows beyond max_bytes after open.
+        let growing = dir.join("growing.bin");
+        fs::write(&growing, b"12345").unwrap();
+        let (mut bf, _) = BoundedFile::open(&growing, 8).unwrap();
+        fs::write(&growing, b"1234567890").unwrap();
+        let mut sink = Vec::new();
+        let read_err = bf.read_to_end(&mut sink).unwrap_err();
+        assert_eq!(read_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(sink.len(), 8);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
