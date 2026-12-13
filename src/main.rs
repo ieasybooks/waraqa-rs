@@ -1,10 +1,11 @@
 //! Command-line interface for Waraqa Arabic OCR (`waraqa-cli`).
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use waraqa::{InferenceOptions, LineCrop, Model, Waraqa, models};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,6 +169,20 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
     }))
 }
 
+fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
+    let mut decoder = ImageReader::open(path)
+        .with_context(|| format!("opening image {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("detecting format of image {}", path.display()))?
+        .into_decoder()
+        .with_context(|| format!("decoding image {}", path.display()))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("reading pixels of {}", path.display()))?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 fn run() -> anyhow::Result<()> {
     let args = match parse_args(env::args().skip(1))? {
         Action::Help => {
@@ -219,7 +234,7 @@ fn run() -> anyhow::Result<()> {
 
     let multi = args.inputs.len() > 1;
     for path in &args.inputs {
-        let img = image::open(path).with_context(|| format!("opening image {}", path.display()))?;
+        let img = open_image_oriented(path)?;
         match args.mode {
             Mode::Line => {
                 let rec = ocr
@@ -317,5 +332,102 @@ mod tests {
         assert!(parse(&["--download", "--line"]).is_err());
         assert!(parse(&["--download", "--threads", "2"]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    fn jpeg_with_exif_orientation(img: &DynamicImage, orientation: u8) -> Vec<u8> {
+        let mut raw = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut raw),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xD8]);
+        let app1: [u8; 36] = [
+            0xFF,
+            0xE1,
+            0x00,
+            0x22, // length = 34
+            b'E',
+            b'x',
+            b'i',
+            b'f',
+            0x00,
+            0x00,
+            b'I',
+            b'I', // little-endian TIFF
+            0x2A,
+            0x00,
+            0x08,
+            0x00,
+            0x00,
+            0x00, // IFD0 offset = 8
+            0x01,
+            0x00, // 1 entry
+            0x12,
+            0x01, // tag 0x0112 = Orientation
+            0x03,
+            0x00, // type SHORT
+            0x01,
+            0x00,
+            0x00,
+            0x00, // count = 1
+            orientation,
+            0x00,
+            0x00,
+            0x00, // value
+            0x00,
+            0x00,
+            0x00,
+            0x00, // next IFD = 0
+        ];
+        let mut out = Vec::with_capacity(raw.len() + app1.len());
+        out.extend_from_slice(&raw[..2]);
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&raw[2..]);
+        out
+    }
+
+    #[test]
+    fn open_image_oriented_applies_exif_orientations_2_3_and_6() {
+        // 32x16 asymmetric image with a single dark 8x8 block in the top-left corner.
+        let mut upright = image::GrayImage::from_pixel(32, 16, image::Luma([240]));
+        for y in 0..8 {
+            for x in 0..8 {
+                upright.put_pixel(x, y, image::Luma([10]));
+            }
+        }
+        let upright_dyn = DynamicImage::ImageLuma8(upright);
+        let cases = [
+            // Orientation 2 (horizontal flip): stored pixels are mirrored horizontally.
+            (2_u8, upright_dyn.fliph()),
+            // Orientation 3 (180°): stored pixels are rotated 180°.
+            (3_u8, upright_dyn.rotate180()),
+            // Orientation 6 (90° CW to view): stored pixels are rotated 270° CW (90° CCW).
+            (6_u8, upright_dyn.rotate270()),
+        ];
+        let pid = std::process::id();
+        for (orientation, stored) in cases {
+            let path = std::env::temp_dir().join(format!("waraqa-exif-{pid}-{orientation}.jpg"));
+            let bytes = jpeg_with_exif_orientation(&stored, orientation);
+            std::fs::write(&path, bytes).unwrap();
+            let decoded = open_image_oriented(&path);
+            let _ = std::fs::remove_file(&path);
+            let decoded = decoded.unwrap().to_luma8();
+            assert_eq!(
+                decoded.dimensions(),
+                (32, 16),
+                "orientation {orientation} dimensions"
+            );
+            assert!(
+                decoded.get_pixel(3, 3)[0] < 40,
+                "orientation {orientation}: top-left should be dark, got {}",
+                decoded.get_pixel(3, 3)[0]
+            );
+            assert!(
+                decoded.get_pixel(28, 12)[0] > 200,
+                "orientation {orientation}: bottom-right should be light, got {}",
+                decoded.get_pixel(28, 12)[0]
+            );
+        }
     }
 }
