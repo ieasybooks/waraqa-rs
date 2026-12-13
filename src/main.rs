@@ -747,7 +747,32 @@ fn inspect_jpeg_decode_scratch<R: Read + Seek>(path: &Path, reader: &mut R) -> a
 enum WebpBitstream {
     Unknown,
     Lossless,
-    Lossy { has_alph: bool },
+    Lossy {
+        has_alph: bool,
+        alph_compressed: bool,
+    },
+}
+
+impl WebpBitstream {
+    fn mark_lossy(self) -> Self {
+        match self {
+            Self::Lossy { .. } => self,
+            _ => Self::Lossy {
+                has_alph: false,
+                alph_compressed: false,
+            },
+        }
+    }
+
+    fn record_alph(self, alph_compressed: bool) -> Self {
+        match self {
+            Self::Lossy { has_alph: true, .. } => self,
+            _ => Self::Lossy {
+                has_alph: true,
+                alph_compressed,
+            },
+        }
+    }
 }
 
 struct WebpChunkSummary {
@@ -823,8 +848,7 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
                 }
             }
             b"VP8 " if size >= 10 => {
-                let had_alph = matches!(summary.bitstream, WebpBitstream::Lossy { has_alph: true });
-                summary.bitstream = WebpBitstream::Lossy { has_alph: had_alph };
+                summary.bitstream = summary.bitstream.mark_lossy();
                 let mut hdr = [0u8; 10];
                 if reader.read_exact(&mut hdr).is_ok()
                     && hdr[3..6] == [0x9d, 0x01, 0x2a]
@@ -835,7 +859,9 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
                 }
             }
             b"ALPH" => {
-                summary.bitstream = WebpBitstream::Lossy { has_alph: true };
+                let compressed =
+                    size >= 1 && read_u8_opt(reader).is_some_and(|info| (info & 0b0000_0011) == 1);
+                summary.bitstream = summary.bitstream.record_alph(compressed);
                 summary.has_alpha = true;
             }
             b"EXIF" => {
@@ -891,9 +917,22 @@ fn inspect_webp_decode_scratch<R: Read + Seek>(
     }
     match summary.bitstream {
         WebpBitstream::Lossless if !summary.has_alpha => Ok(canvas_pixels.saturating_mul(4)),
-        WebpBitstream::Lossy { has_alph } => {
+        WebpBitstream::Lossy {
+            has_alph,
+            alph_compressed,
+        } => {
+            // `image-webp` keeps the YUV420 frame (~1.5x) live alongside the output buffer.
+            // With `ALPH`, `read_alpha_chunk` allocates the 1x alpha plane; when compression
+            // method 1 (lossless) is used, it also holds a 4x RGBA temporary buffer live while
+            // extracting the green channel into the 1x alpha plane (`extended.rs:287-294`).
             let yuv_bytes = canvas_pixels.saturating_mul(3) / 2;
-            let alph_bytes = if has_alph { canvas_pixels } else { 0 };
+            let alph_bytes = if !has_alph {
+                0
+            } else if alph_compressed {
+                canvas_pixels.saturating_mul(5)
+            } else {
+                canvas_pixels
+            };
             Ok(yuv_bytes.saturating_add(alph_bytes))
         }
         _ => Ok(0),
@@ -2228,5 +2267,119 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("WebP EXIF metadata"), "{err:#}");
+    }
+
+    fn build_lossy_webp(w: u32, h: u32, alph_info: Option<u8>, alph_first: bool) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        let wb = ((w as u16) & 0x3fff).to_le_bytes();
+        let hb = ((h as u16) & 0x3fff).to_le_bytes();
+        let vp8 = [
+            0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, wb[0], wb[1], hb[0], hb[1],
+        ];
+        if let Some(info) = alph_info {
+            let wm1 = (w - 1).to_le_bytes();
+            let hm1 = (h - 1).to_le_bytes();
+            let vp8x = [
+                0x10, 0, 0, 0, wm1[0], wm1[1], wm1[2], hm1[0], hm1[1], hm1[2],
+            ];
+            push_riff_chunk(&mut chunks, *b"VP8X", &vp8x);
+            if alph_first {
+                push_riff_chunk(&mut chunks, *b"ALPH", &[info, 0x00]);
+                push_riff_chunk(&mut chunks, *b"VP8 ", &vp8);
+            } else {
+                push_riff_chunk(&mut chunks, *b"VP8 ", &vp8);
+                push_riff_chunk(&mut chunks, *b"ALPH", &[info, 0x00]);
+            }
+        } else {
+            push_riff_chunk(&mut chunks, *b"VP8 ", &vp8);
+        }
+        wrap_webp(&chunks)
+    }
+
+    #[test]
+    fn inspect_webp_decode_scratch_accounts_for_compressed_lossy_alpha() {
+        // 8000x8000 lossy WebP with lossless-compressed ALPH (compression=1):
+        // 96M YUV + 256M temp RGBA + 64M alpha plane = 416M scratch (+ 256M output = 672M > 512 MiB).
+        for alph_first in [true, false] {
+            let webp = build_lossy_webp(8_000, 8_000, Some(0x01), alph_first);
+            let scratch = inspect_webp_decode_scratch(
+                Path::new("lossy-alpha-8000.webp"),
+                &mut io::Cursor::new(&webp),
+                webp.len() as u64,
+            )
+            .unwrap();
+            assert_eq!(scratch, 416_000_000);
+            let err = validate_decode_budget(
+                Path::new("lossy-alpha-8000.webp"),
+                8_000,
+                8_000,
+                256_000_000,
+                Orientation::NoTransforms,
+                0,
+                scratch,
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("672000000"), "{err:#}");
+        }
+
+        // Uncompressed ALPH (compression=0) only holds the 1x alpha plane (160M scratch + 256M = 416M).
+        let raw_alph = build_lossy_webp(8_000, 8_000, Some(0x00), true);
+        let raw_scratch = inspect_webp_decode_scratch(
+            Path::new("lossy-raw-alpha-8000.webp"),
+            &mut io::Cursor::new(&raw_alph),
+            raw_alph.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(raw_scratch, 160_000_000);
+        validate_decode_budget(
+            Path::new("lossy-raw-alpha-8000.webp"),
+            8_000,
+            8_000,
+            256_000_000,
+            Orientation::NoTransforms,
+            0,
+            raw_scratch,
+        )
+        .unwrap();
+
+        // Opaque 8000x8000 lossy WebP (no ALPH) stays at 96M scratch + 192M output = 288M <= 512 MiB.
+        let opaque = build_lossy_webp(8_000, 8_000, None, true);
+        let opaque_scratch = inspect_webp_decode_scratch(
+            Path::new("lossy-8000.webp"),
+            &mut io::Cursor::new(&opaque),
+            opaque.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(opaque_scratch, 96_000_000);
+        validate_decode_budget(
+            Path::new("lossy-8000.webp"),
+            8_000,
+            8_000,
+            192_000_000,
+            Orientation::NoTransforms,
+            0,
+            opaque_scratch,
+        )
+        .unwrap();
+
+        // Small 360x360 lossy WebP with compressed ALPH passes easily.
+        let small = build_lossy_webp(360, 360, Some(0x05), true);
+        let small_scratch = inspect_webp_decode_scratch(
+            Path::new("lossy-alpha-360.webp"),
+            &mut io::Cursor::new(&small),
+            small.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(small_scratch, 360 * 360 * 3 / 2 + 360 * 360 * 5);
+        validate_decode_budget(
+            Path::new("lossy-alpha-360.webp"),
+            360,
+            360,
+            360 * 360 * 4,
+            Orientation::NoTransforms,
+            0,
+            small_scratch,
+        )
+        .unwrap();
     }
 }
