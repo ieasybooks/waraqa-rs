@@ -542,6 +542,25 @@ mod tests {
             std::fs::read(bad_dir.join("v1.onnx")).unwrap(),
             b"corrupt-reader"
         );
+
+        // 4. Reader-only provisioning ignores an unrelated corrupt lines.onnx in the same cache dir.
+        let corrupt_lines_dir = cache.path().join("corrupt-lines-cache").join("v1");
+        std::fs::create_dir_all(&corrupt_lines_dir).unwrap();
+        std::fs::write(corrupt_lines_dir.join("lines.onnx"), b"corrupt-detector").unwrap();
+        fetched.clear();
+        ensure_files_with(&corrupt_lines_dir, &[reader_spec], |spec, dest| {
+            fetched.push(spec.name);
+            std::fs::write(dest, reader_bytes)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fetched, vec!["v1.onnx"]);
+        verify_file(&corrupt_lines_dir.join("v1.onnx"), &reader_spec).unwrap();
+        // Existing unrelated corrupt lines.onnx is left untouched.
+        assert_eq!(
+            std::fs::read(corrupt_lines_dir.join("lines.onnx")).unwrap(),
+            b"corrupt-detector"
+        );
     }
 
     #[test]
