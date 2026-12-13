@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::bidi::logical_from_visual;
 use crate::error::{Error, Result};
 use crate::models::{LINES_FILE, Model};
-use crate::order::{Box2D, order_lines};
+use crate::order::{Box2D, median_sorted, order_lines};
 use crate::preprocess::{
     MIN_LINE_WIDTH, line_crop, normalize_contrast, prepare_line_crops, scale_to_height, to_gray,
     validate_image_dimensions,
@@ -419,7 +419,7 @@ impl Waraqa {
             .iter()
             .any(|b| b.height() >= 120.0 && b.aspect_ratio() < 0.25);
         ratios.sort_by(f32::total_cmp);
-        let median_ratio = ratios.get(ratios.len() / 2).copied();
+        let median_ratio = median_sorted(&ratios);
         let ink_share = gray.as_raw().iter().filter(|&&v| v < 200).count() as f32
             / gray.as_raw().len().max(1) as f32;
         let suspicious = tall_vertical

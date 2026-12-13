@@ -71,13 +71,22 @@ impl Box2D {
     }
 }
 
-fn median_line_height(boxes: &[Box2D]) -> f32 {
-    if boxes.is_empty() {
-        return 1.0;
+pub(crate) fn median_sorted(sorted: &[f32]) -> Option<f32> {
+    if sorted.is_empty() {
+        return None;
     }
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some(f32::midpoint(sorted[mid - 1], sorted[mid]))
+    } else {
+        Some(sorted[mid])
+    }
+}
+
+fn median_line_height(boxes: &[Box2D]) -> f32 {
     let mut hs: Vec<f32> = boxes.iter().map(|b| b.height()).collect();
     hs.sort_by(f32::total_cmp);
-    hs[hs.len() / 2].max(1.0)
+    median_sorted(&hs).unwrap_or(1.0).max(1.0)
 }
 
 fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usize>, Vec<usize>)> {
@@ -612,5 +621,19 @@ mod tests {
             order_lines(&boxes, 1000.0, 1400.0),
             vec![0, 2, 4, 5, 7, 1, 3, 6, 8]
         );
+    }
+
+    #[test]
+    fn median_sorted_averages_two_middle_elements_for_even_slices() {
+        assert_eq!(median_sorted(&[]), None);
+        assert_eq!(median_sorted(&[3.0]), Some(3.0));
+        assert!((median_sorted(&[0.5, 0.7, 0.9, 1.1]).unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(median_sorted(&[0.5, 0.7, 1.1]), Some(0.7));
+
+        let boxes = [
+            Box2D::new(0.0, 0.0, 100.0, 20.0),
+            Box2D::new(0.0, 30.0, 100.0, 70.0),
+        ];
+        assert!((median_line_height(&boxes) - 30.0).abs() < 1e-6);
     }
 }
