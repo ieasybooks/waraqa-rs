@@ -57,46 +57,139 @@ fn bt601_luma(red: f32, green: f32, blue: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
-    if let DynamicImage::ImageLuma8(g) = image {
-        let (width, height) = g.dimensions();
-        let expected = (width as usize).saturating_mul(height as usize);
-        if g.as_raw().len() == expected {
-            return g.clone();
-        }
-        // `GrayImage::from_raw` permits trailing slack bytes beyond `width * height`.
-        return GrayImage::from_raw(width, height, g.as_raw()[..expected].to_vec())
-            .expect("truncated grayscale buffer matches dimensions");
-    }
-    if matches!(image, DynamicImage::ImageLuma16(_)) {
-        return image.to_luma8();
-    }
-    if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        let mut out = GrayImage::new(width, height);
-        for (dst, px) in out.as_mut().iter_mut().zip(rgba.pixels()) {
-            let alpha = f32::from(px[3]) / 255.0;
-            let red = f32::from(px[0]) * alpha + 255.0 * (1.0 - alpha);
-            let green = f32::from(px[1]) * alpha + 255.0 * (1.0 - alpha);
-            let blue = f32::from(px[2]) * alpha + 255.0 * (1.0 - alpha);
-            *dst = bt601_luma(red, green, blue);
-        }
-        return out;
-    }
-    let rgb_owned;
-    let rgb = if let DynamicImage::ImageRgb8(img) = image {
-        img
+#[inline]
+fn u16_to_u8(sample: u16) -> u8 {
+    ((u32::from(sample) + 128) / 257) as u8
+}
+
+#[inline]
+fn f32_to_u8(sample: f32) -> u8 {
+    if sample.is_nan() {
+        0
     } else {
-        rgb_owned = image.to_rgb8();
-        &rgb_owned
-    };
-    let (width, height) = rgb.dimensions();
+        (sample.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
+}
+
+#[inline]
+fn composite_alpha_u8(channel: u8, alpha: u8) -> f32 {
+    let a = f32::from(alpha) / 255.0;
+    f32::from(channel) * a + 255.0 * (1.0 - a)
+}
+
+fn map_to_gray<P: image::Pixel>(
+    width: u32,
+    height: u32,
+    pixels: impl Iterator<Item = P>,
+    f: impl Fn(P) -> u8,
+) -> GrayImage {
     let mut out = GrayImage::new(width, height);
-    for (dst, px) in out.as_mut().iter_mut().zip(rgb.pixels()) {
-        *dst = bt601_luma(f32::from(px[0]), f32::from(px[1]), f32::from(px[2]));
+    for (dst, px) in out.as_mut().iter_mut().zip(pixels) {
+        *dst = f(px);
     }
     out
+}
+
+#[inline]
+fn rgba_u8_to_gray(r: u8, g: u8, b: u8, a: u8) -> u8 {
+    bt601_luma(
+        composite_alpha_u8(r, a),
+        composite_alpha_u8(g, a),
+        composite_alpha_u8(b, a),
+    )
+}
+
+pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
+    match image {
+        DynamicImage::ImageLuma8(g) => {
+            let (width, height) = g.dimensions();
+            let expected = (width as usize).saturating_mul(height as usize);
+            if g.as_raw().len() == expected {
+                return g.clone();
+            }
+            // `GrayImage::from_raw` permits trailing slack bytes beyond `width * height`.
+            GrayImage::from_raw(width, height, g.as_raw()[..expected].to_vec())
+                .expect("truncated grayscale buffer matches dimensions")
+        }
+        DynamicImage::ImageLuma16(g) => {
+            map_to_gray(g.width(), g.height(), g.pixels().copied(), |p| {
+                u16_to_u8(p[0])
+            })
+        }
+        DynamicImage::ImageLumaA8(g) => {
+            map_to_gray(g.width(), g.height(), g.pixels().copied(), |p| {
+                composite_alpha_u8(p[0], p[1]).round().clamp(0.0, 255.0) as u8
+            })
+        }
+        DynamicImage::ImageLumaA16(g) => {
+            map_to_gray(g.width(), g.height(), g.pixels().copied(), |p| {
+                composite_alpha_u8(u16_to_u8(p[0]), u16_to_u8(p[1]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+        }
+        DynamicImage::ImageRgb8(rgb) => {
+            map_to_gray(rgb.width(), rgb.height(), rgb.pixels().copied(), |p| {
+                bt601_luma(f32::from(p[0]), f32::from(p[1]), f32::from(p[2]))
+            })
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            map_to_gray(rgba.width(), rgba.height(), rgba.pixels().copied(), |p| {
+                rgba_u8_to_gray(p[0], p[1], p[2], p[3])
+            })
+        }
+        DynamicImage::ImageRgb16(rgb) => {
+            map_to_gray(rgb.width(), rgb.height(), rgb.pixels().copied(), |p| {
+                bt601_luma(
+                    f32::from(u16_to_u8(p[0])),
+                    f32::from(u16_to_u8(p[1])),
+                    f32::from(u16_to_u8(p[2])),
+                )
+            })
+        }
+        DynamicImage::ImageRgba16(rgba) => {
+            map_to_gray(rgba.width(), rgba.height(), rgba.pixels().copied(), |p| {
+                rgba_u8_to_gray(
+                    u16_to_u8(p[0]),
+                    u16_to_u8(p[1]),
+                    u16_to_u8(p[2]),
+                    u16_to_u8(p[3]),
+                )
+            })
+        }
+        DynamicImage::ImageRgb32F(rgb) => {
+            map_to_gray(rgb.width(), rgb.height(), rgb.pixels().copied(), |p| {
+                bt601_luma(
+                    f32::from(f32_to_u8(p[0])),
+                    f32::from(f32_to_u8(p[1])),
+                    f32::from(f32_to_u8(p[2])),
+                )
+            })
+        }
+        DynamicImage::ImageRgba32F(rgba) => {
+            map_to_gray(rgba.width(), rgba.height(), rgba.pixels().copied(), |p| {
+                rgba_u8_to_gray(
+                    f32_to_u8(p[0]),
+                    f32_to_u8(p[1]),
+                    f32_to_u8(p[2]),
+                    f32_to_u8(p[3]),
+                )
+            })
+        }
+        _ => {
+            if image.color().has_alpha() {
+                let rgba = image.to_rgba8();
+                map_to_gray(rgba.width(), rgba.height(), rgba.pixels().copied(), |p| {
+                    rgba_u8_to_gray(p[0], p[1], p[2], p[3])
+                })
+            } else {
+                let rgb = image.to_rgb8();
+                map_to_gray(rgb.width(), rgb.height(), rgb.pixels().copied(), |p| {
+                    bt601_luma(f32::from(p[0]), f32::from(p[1]), f32::from(p[2]))
+                })
+            }
+        }
+    }
 }
 
 fn percentile_u8(pixels: &[u8], pct: f32) -> f32 {
@@ -1608,5 +1701,79 @@ mod tests {
         assert_eq!(paper.dimensions(), (420, 420));
         // Paper estimate over the dark text stroke must recover the surrounding bright paper.
         assert!(paper.get_pixel(210, 206)[0] > 160);
+    }
+
+    #[test]
+    fn to_gray_16bit_and_float_variants_match_bt601_without_intermediate_rgb8_buffer() {
+        use image::{ImageBuffer, LumaA, Rgb, Rgba};
+
+        // Verify all 65,536 u16 values match image::DynamicImage::ImageLuma16::to_luma8() bit-for-bit.
+        let luma16_buf: Vec<u16> = (0..=u16::MAX).collect();
+        let luma16 = DynamicImage::ImageLuma16(
+            ImageBuffer::<Luma<u16>, _>::from_raw(256, 256, luma16_buf).unwrap(),
+        );
+        assert_eq!(to_gray(&luma16).as_raw(), luma16.to_luma8().as_raw());
+
+        // RGB16 direct conversion matches to_rgb8() -> BT.601 bit-for-bit.
+        let mut color16 = ImageBuffer::<Rgb<u16>, Vec<u16>>::new(16, 16);
+        let mut alpha16 = ImageBuffer::<Rgba<u16>, Vec<u16>>::new(16, 16);
+        let mut gray_alpha16 = ImageBuffer::<LumaA<u16>, Vec<u16>>::new(16, 16);
+        let mut color_f32 = ImageBuffer::<Rgb<f32>, Vec<f32>>::new(16, 16);
+        let mut alpha_f32 = ImageBuffer::<Rgba<f32>, Vec<f32>>::new(16, 16);
+        for y in 0..16_u32 {
+            for x in 0..16_u32 {
+                let r = ((x * 4369) & 0xFFFF) as u16;
+                let g = ((y * 4369) & 0xFFFF) as u16;
+                let b = (((x ^ y) * 4369) & 0xFFFF) as u16;
+                let a = (((x + y) * 2184) & 0xFFFF) as u16;
+                color16.put_pixel(x, y, Rgb([r, g, b]));
+                alpha16.put_pixel(x, y, Rgba([r, g, b, a]));
+                gray_alpha16.put_pixel(x, y, LumaA([g, a]));
+                color_f32.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        f32::from(r) / 65535.0,
+                        f32::from(g) / 65535.0,
+                        f32::from(b) / 65535.0,
+                    ]),
+                );
+                alpha_f32.put_pixel(
+                    x,
+                    y,
+                    Rgba([
+                        f32::from(r) / 65535.0,
+                        f32::from(g) / 65535.0,
+                        f32::from(b) / 65535.0,
+                        f32::from(a) / 65535.0,
+                    ]),
+                );
+            }
+        }
+        let opaque16 = DynamicImage::ImageRgb16(color16);
+        assert_eq!(
+            to_gray(&opaque16).as_raw(),
+            to_gray(&DynamicImage::ImageRgb8(opaque16.to_rgb8())).as_raw()
+        );
+        let trans16 = DynamicImage::ImageRgba16(alpha16);
+        assert_eq!(
+            to_gray(&trans16).as_raw(),
+            to_gray(&DynamicImage::ImageRgba8(trans16.to_rgba8())).as_raw()
+        );
+        let gray_trans16 = DynamicImage::ImageLumaA16(gray_alpha16);
+        assert_eq!(
+            to_gray(&gray_trans16).as_raw(),
+            to_gray(&DynamicImage::ImageRgba8(gray_trans16.to_rgba8())).as_raw()
+        );
+        let opaque_float = DynamicImage::ImageRgb32F(color_f32);
+        assert_eq!(
+            to_gray(&opaque_float).as_raw(),
+            to_gray(&DynamicImage::ImageRgb8(opaque_float.to_rgb8())).as_raw()
+        );
+        let trans_float = DynamicImage::ImageRgba32F(alpha_f32);
+        assert_eq!(
+            to_gray(&trans_float).as_raw(),
+            to_gray(&DynamicImage::ImageRgba8(trans_float.to_rgba8())).as_raw()
+        );
     }
 }
