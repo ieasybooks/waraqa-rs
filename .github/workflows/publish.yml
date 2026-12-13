@@ -74,13 +74,20 @@ jobs:
             esac
           }
           publish_crate waraqa
-          # Wait for crates.io index propagation before publishing waraqa-cli.
-          for _ in $(seq 1 18); do
-            status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
-              --user-agent "waraqa-rs release ($GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/waraqa/$version")
-            if [ "$status" = "200" ]; then
+          # Wait for crates.io sparse index propagation before publishing waraqa-cli.
+          ready=false
+          for _ in $(seq 1 24); do
+            if curl --silent --fail \
+              --user-agent "waraqa-rs release ($GITHUB_REPOSITORY)" \
+              "https://index.crates.io/wa/ra/waraqa" \
+              | jq -se --arg v "$version" 'any(.[]; .vers == $v)' >/dev/null 2>&1; then
+              ready=true
               break
             fi
             sleep 5
           done
+          if [ "$ready" != "true" ]; then
+            echo "::error::Timed out waiting for waraqa $version to appear in crates.io sparse index"
+            exit 1
+          fi
           publish_crate waraqa-cli
