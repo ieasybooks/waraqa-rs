@@ -24,16 +24,26 @@ ARTIFACTS = {
 }
 
 
-def host_target():
-    system = platform.system()
-    arm = platform.machine().lower() in ("arm64", "aarch64")
+X86_64_ARCHES = frozenset({"x86_64", "amd64"})
+ARM64_ARCHES = frozenset({"arm64", "aarch64"})
+
+
+def host_target(system=None, machine=None):
+    system = platform.system() if system is None else system
+    arch = (platform.machine() if machine is None else machine).lower()
     if system == "Linux":
-        return "aarch64-unknown-linux-gnu" if arm else "x86_64-unknown-linux-gnu"
-    if system == "Darwin" and arm:
+        if arch in X86_64_ARCHES:
+            return "x86_64-unknown-linux-gnu"
+        if arch in ARM64_ARCHES:
+            return "aarch64-unknown-linux-gnu"
+    elif system == "Darwin" and arch in ARM64_ARCHES:
         return "aarch64-apple-darwin"
-    if system == "Windows" and not arm:
+    elif system == "Windows" and arch in X86_64_ARCHES:
         return "x86_64-pc-windows-msvc"
-    raise SystemExit("No pinned native runtime for this host; supply --target or provision ONNX Runtime 1.31 yourself")
+    raise SystemExit(
+        f"No pinned native runtime for host {system}/{arch}; "
+        f"supply --target or provision ONNX Runtime {VERSION} yourself"
+    )
 
 
 def main():
