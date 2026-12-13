@@ -1,7 +1,5 @@
 //! Image preprocessing matching Waraqa's training and Python inference pipelines.
 
-use std::collections::VecDeque;
-
 use image::{DynamicImage, GrayImage, Luma, imageops::FilterType};
 
 use crate::error::{Error, Result};
@@ -191,6 +189,19 @@ pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
     }
 }
 
+fn percentile_from_hist(hist: &[usize; 256], len: usize, pct: f32) -> f32 {
+    if len == 0 {
+        return 0.0;
+    }
+    let pos = (pct / 100.0) * (len - 1) as f32;
+    let lo_idx = pos.floor() as usize;
+    let hi_idx = pos.ceil() as usize;
+    let frac = pos - lo_idx as f32;
+    let lo_val = f32::from(hist_nth(hist, lo_idx));
+    let hi_val = f32::from(hist_nth(hist, hi_idx));
+    lo_val * (1.0 - frac) + hi_val * frac
+}
+
 fn percentile_u8(pixels: &[u8], pct: f32) -> f32 {
     if pixels.is_empty() {
         return 0.0;
@@ -199,13 +210,7 @@ fn percentile_u8(pixels: &[u8], pct: f32) -> f32 {
     for &v in pixels {
         hist[usize::from(v)] += 1;
     }
-    let pos = (pct / 100.0) * (pixels.len() - 1) as f32;
-    let lo_idx = pos.floor() as usize;
-    let hi_idx = pos.ceil() as usize;
-    let frac = pos - lo_idx as f32;
-    let lo_val = f32::from(hist_nth(&hist, lo_idx));
-    let hi_val = f32::from(hist_nth(&hist, hi_idx));
-    lo_val * (1.0 - frac) + hi_val * frac
+    percentile_from_hist(&hist, pixels.len(), pct)
 }
 
 fn hist_nth(hist: &[usize; 256], mut target: usize) -> u8 {
@@ -219,17 +224,20 @@ fn hist_nth(hist: &[usize; 256], mut target: usize) -> u8 {
 }
 
 pub(crate) fn normalize_contrast(gray: &GrayImage) -> GrayImage {
-    let (w, h) = gray.dimensions();
+    normalize_contrast_owned(gray.clone())
+}
+
+pub(crate) fn normalize_contrast_owned(mut base: GrayImage) -> GrayImage {
+    let (w, h) = base.dimensions();
     if w.min(h) < 4 {
-        return gray.clone();
+        return base;
     }
-    let mut base = prepare_base(gray);
+    invert_if_dark_in_place(&mut base);
     if w.min(h) >= 8 {
-        let paper = estimate_paper(&base);
-        let p_lo = percentile_u8(paper.as_raw(), 5.0);
-        let p_hi = percentile_u8(paper.as_raw(), 95.0);
+        let paper = estimate_paper_compact(&base);
+        let (p_lo, p_hi) = paper.percentiles_5_95();
         if p_hi - p_lo > UNEVEN {
-            flatten_in_place(&mut base, &paper);
+            flatten_in_place_paper(&mut base, &paper);
         }
     }
     stretch_gentle(&mut base);
@@ -237,27 +245,31 @@ pub(crate) fn normalize_contrast(gray: &GrayImage) -> GrayImage {
 }
 
 /// Returns `(strong, gentle)` normalized grayscale images while computing illumination once.
-fn normalize_pair(gray: &GrayImage) -> (GrayImage, GrayImage) {
-    let (w, h) = gray.dimensions();
+fn normalize_pair_owned(mut base: GrayImage) -> (GrayImage, GrayImage) {
+    let (w, h) = base.dimensions();
     if w.min(h) < 4 {
-        return (gray.clone(), gray.clone());
+        let copy = base.clone();
+        return (base, copy);
     }
-    let base = prepare_base(gray);
+    invert_if_dark_in_place(&mut base);
 
     let (mut strong, mut gentle) = if w.min(h) >= 8 {
-        let paper = estimate_paper(&base);
-        let p_lo = percentile_u8(paper.as_raw(), 5.0);
-        let p_hi = percentile_u8(paper.as_raw(), 95.0);
-        let mut flattened = base.clone();
-        flatten_in_place(&mut flattened, &paper);
-        let gentle = if p_hi - p_lo > UNEVEN {
-            flattened.clone()
+        let paper = estimate_paper_compact(&base);
+        let (p_lo, p_hi) = paper.percentiles_5_95();
+        if p_hi - p_lo > UNEVEN {
+            flatten_in_place_paper(&mut base, &paper);
+            drop(paper);
+            let gentle = base.clone();
+            (base, gentle)
         } else {
-            base
-        };
-        (flattened, gentle)
+            let mut flattened = base.clone();
+            flatten_in_place_paper(&mut flattened, &paper);
+            drop(paper);
+            (flattened, base)
+        }
     } else {
-        (base.clone(), base)
+        let copy = base.clone();
+        (copy, base)
     };
 
     let s_lo = percentile_u8(strong.as_raw(), 1.0);
@@ -268,20 +280,44 @@ fn normalize_pair(gray: &GrayImage) -> (GrayImage, GrayImage) {
     (strong, gentle)
 }
 
-fn prepare_base(gray: &GrayImage) -> GrayImage {
-    let mut base = gray.clone();
-    if is_dark(&base) {
+#[cfg(test)]
+fn normalize_pair(gray: &GrayImage) -> (GrayImage, GrayImage) {
+    normalize_pair_owned(gray.clone())
+}
+
+fn invert_if_dark_in_place(base: &mut GrayImage) {
+    if is_dark(base) {
         for p in base.as_mut() {
             *p = 255 - *p;
         }
     }
-    base
 }
 
-fn flatten_in_place(img: &mut GrayImage, paper: &GrayImage) {
-    for (dst, &bg) in img.as_mut().iter_mut().zip(paper.as_raw()) {
-        let denom = f32::from(bg.max(1));
-        *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
+fn flatten_in_place_paper(img: &mut GrayImage, paper: &PaperEstimate) {
+    match paper {
+        PaperEstimate::Full(full) => {
+            for (dst, &bg) in img.as_mut().iter_mut().zip(full.as_raw()) {
+                let denom = f32::from(bg.max(1));
+                *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+        PaperEstimate::Downsampled {
+            small,
+            width,
+            height,
+        } => {
+            let x_map = build_bilinear_x_map(small.width() as usize, *width);
+            let mut row_bg = vec![0_u8; *width];
+            let raw = img.as_mut();
+            for y in 0..*height {
+                sample_bilinear_row(small, *height, y, &x_map, &mut row_bg);
+                let dst_row = &mut raw[y * *width..(y + 1) * *width];
+                for (dst, &bg) in dst_row.iter_mut().zip(&row_bg) {
+                    let denom = f32::from(bg.max(1));
+                    *dst = (f32::from(*dst) / denom * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
     }
 }
 
@@ -345,17 +381,123 @@ impl MorphOp {
     }
 }
 
-fn estimate_paper(gray: &GrayImage) -> GrayImage {
+enum PaperEstimate {
+    Full(GrayImage),
+    Downsampled {
+        small: GrayImage,
+        width: usize,
+        height: usize,
+    },
+}
+
+fn build_bilinear_x_map(src_w: usize, dst_w: usize) -> Vec<(usize, usize, f32)> {
+    let max_x = src_w.saturating_sub(1) as f32;
+    let scale = src_w as f32 / dst_w.max(1) as f32;
+    (0..dst_w)
+        .map(|dx| {
+            let fx = ((dx as f32 + 0.5) * scale - 0.5).clamp(0.0, max_x);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w.saturating_sub(1));
+            (x0, x1, fx - x0 as f32)
+        })
+        .collect()
+}
+
+fn sample_bilinear_row(
+    small: &GrayImage,
+    dst_h: usize,
+    y: usize,
+    x_map: &[(usize, usize, f32)],
+    out: &mut [u8],
+) {
+    let sw = small.width() as usize;
+    let sh = small.height() as usize;
+    let raw = small.as_raw();
+    let fy = ((y as f32 + 0.5) * sh as f32 / dst_h.max(1) as f32 - 0.5)
+        .clamp(0.0, sh.saturating_sub(1) as f32);
+    let y0 = fy.floor() as usize;
+    let y1 = (y0 + 1).min(sh.saturating_sub(1));
+    let wy = fy - y0 as f32;
+    let row_w0 = 1.0 - wy;
+    let row0 = &raw[y0 * sw..(y0 + 1) * sw];
+    let row1 = &raw[y1 * sw..(y1 + 1) * sw];
+    for (dst, &(x0, x1, wx)) in out.iter_mut().zip(x_map) {
+        let col_w0 = 1.0 - wx;
+        let top = col_w0 * f32::from(row0[x0]) + wx * f32::from(row0[x1]);
+        let bot = col_w0 * f32::from(row1[x0]) + wx * f32::from(row1[x1]);
+        *dst = (row_w0 * top + wy * bot).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+impl PaperEstimate {
+    fn percentiles_5_95(&self) -> (f32, f32) {
+        match self {
+            Self::Full(img) => (
+                percentile_u8(img.as_raw(), 5.0),
+                percentile_u8(img.as_raw(), 95.0),
+            ),
+            Self::Downsampled {
+                small,
+                width,
+                height,
+            } => {
+                let x_map = build_bilinear_x_map(small.width() as usize, *width);
+                let mut row_buf = vec![0_u8; *width];
+                let mut hist = [0_usize; 256];
+                for y in 0..*height {
+                    sample_bilinear_row(small, *height, y, &x_map, &mut row_buf);
+                    for &v in &row_buf {
+                        hist[usize::from(v)] += 1;
+                    }
+                }
+                let total = width.saturating_mul(*height);
+                (
+                    percentile_from_hist(&hist, total, 5.0),
+                    percentile_from_hist(&hist, total, 95.0),
+                )
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn materialize(&self) -> GrayImage {
+        match self {
+            Self::Full(img) => img.clone(),
+            Self::Downsampled {
+                small,
+                width,
+                height,
+            } => {
+                let x_map = build_bilinear_x_map(small.width() as usize, *width);
+                let mut out = vec![0_u8; width * height];
+                for y in 0..*height {
+                    sample_bilinear_row(
+                        small,
+                        *height,
+                        y,
+                        &x_map,
+                        &mut out[y * *width..(y + 1) * *width],
+                    );
+                }
+                GrayImage::from_raw(*width as u32, *height as u32, out)
+                    .expect("matching paper size")
+            }
+        }
+    }
+}
+
+fn estimate_paper_compact(gray: &GrayImage) -> PaperEstimate {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
     let k = ((w.min(h) / 3) | 1).max(3);
     let radius = k / 2;
     if radius <= MAX_EXACT_ELLIPSE_RADIUS {
         let dilated = morph_ellipse(gray, radius, MorphOp::Dilate);
         let closed = morph_ellipse(&dilated, radius, MorphOp::Erode);
-        return box_blur(&closed, radius);
+        return PaperEstimate::Full(box_blur(&closed, radius));
     }
     // For very large pages passed to line/contrast normalization, estimate the smooth
-    // low-frequency paper background at reduced resolution with exact elliptical closing.
+    // low-frequency paper background at reduced resolution and stream bilinear rows during
+    // flattening to avoid materializing a full-resolution background copy.
     let divisor = radius.div_ceil(MAX_EXACT_ELLIPSE_RADIUS);
     let sw = (w / divisor).max(8);
     let sh = (h / divisor).max(8);
@@ -365,7 +507,16 @@ fn estimate_paper(gray: &GrayImage) -> GrayImage {
     let dilated = morph_ellipse(&small, sr, MorphOp::Dilate);
     let closed = morph_ellipse(&dilated, sr, MorphOp::Erode);
     let blurred = box_blur(&closed, sr);
-    resize_gray_bounded(&blurred, w, h, FilterType::Triangle)
+    PaperEstimate::Downsampled {
+        small: blurred,
+        width: w,
+        height: h,
+    }
+}
+
+#[cfg(test)]
+fn estimate_paper(gray: &GrayImage) -> GrayImage {
+    estimate_paper_compact(gray).materialize()
 }
 
 /// Half-widths `dx` for each vertical offset `abs_dy in 0..=radius`, matching
@@ -828,22 +979,56 @@ fn pad_constant(
     GrayImage::from_raw(out_width, out_height, out).expect("matching padded size")
 }
 
+#[derive(Clone)]
+pub(crate) struct BitMask {
+    bits: Vec<u64>,
+}
+
+impl BitMask {
+    fn new(len: usize) -> Self {
+        Self {
+            bits: vec![0; len.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        (self.bits[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.bits[idx >> 6] |= 1_u64 << (idx & 63);
+    }
+
+    fn count_ones(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
 pub(crate) enum PreparedLine {
     Passthrough(GrayImage),
     Masked {
-        strong: GrayImage,
+        strong: Option<GrayImage>,
         read: GrayImage,
         width: usize,
         height: usize,
-        ink: Vec<bool>,
-        soft: Vec<bool>,
+        ink: BitMask,
+        soft: BitMask,
         bands: Vec<(usize, usize)>,
     },
 }
 
 /// Auto-crop preparation for single text lines or short snippets (`ocr.py:line_crops`).
+#[cfg(test)]
 pub(crate) fn prepare_line_crops(gray: &GrayImage) -> PreparedLine {
-    let (strong, read) = normalize_pair(gray);
+    prepare_line_crops_owned(gray.clone(), true)
+}
+
+/// Owned auto-crop preparation consuming `gray` in place and dropping `strong` immediately
+/// when no line-detector pass is needed.
+pub(crate) fn prepare_line_crops_owned(gray: GrayImage, keep_strong: bool) -> PreparedLine {
+    let (strong, read) = normalize_pair_owned(gray);
     let (width, height) = (strong.width() as usize, strong.height() as usize);
     let min_v = strong.as_raw().iter().copied().min().unwrap_or(0);
     let max_v = strong.as_raw().iter().copied().max().unwrap_or(0);
@@ -851,38 +1036,31 @@ pub(crate) fn prepare_line_crops(gray: &GrayImage) -> PreparedLine {
         return PreparedLine::Passthrough(read);
     }
 
-    let blurred = if width.min(height) < 36 {
-        strong.clone()
+    let use_median = width.min(height) >= 36;
+    let hist = if use_median {
+        median_3x3_histogram(&strong)
     } else {
-        median_3x3(&strong)
+        gray_histogram(strong.as_raw())
     };
-    let otsu = f32::from(otsu_threshold(&blurred));
-    let lo = f32::from(blurred.as_raw().iter().copied().min().unwrap_or(0));
-    let hi = percentile_u8(blurred.as_raw(), 99.0);
+    let total = width * height;
+    let otsu = f32::from(otsu_from_hist(&hist, total));
+    let lo = f32::from(hist.iter().position(|&c| c > 0).unwrap_or(0) as u8);
+    let hi = percentile_from_hist(&hist, total, 99.0);
     let strict = otsu.min(lo + INK_LEVEL * (hi - lo));
     let loose = otsu.min(lo + 0.8 * (hi - lo));
 
-    let seeds: Vec<bool> = blurred
-        .as_raw()
-        .iter()
-        .map(|&v| f32::from(v) <= strict)
-        .collect();
-    let strict_mask: Vec<bool> = strong
-        .as_raw()
-        .iter()
-        .map(|&v| f32::from(v) <= strict)
-        .collect();
-    let ink = joined_components(&strict_mask, &seeds, width, height);
-    let loose_mask: Vec<bool> = strong
-        .as_raw()
-        .iter()
-        .map(|&v| f32::from(v) <= loose)
-        .collect();
-    let soft = joined_components(&loose_mask, &ink, width, height);
+    let seeds = if use_median {
+        median_3x3_mask(&strong, strict)
+    } else {
+        threshold_mask(strong.as_raw(), strict)
+    };
+    let ink = joined_components_threshold(strong.as_raw(), strict, &seeds, width, height);
+    drop(seeds);
+    let soft = joined_components_threshold(strong.as_raw(), loose, &ink, width, height);
     let bands = text_bands(&ink, width, height);
 
     PreparedLine::Masked {
-        strong,
+        strong: keep_strong.then_some(strong),
         read,
         width,
         height,
@@ -893,10 +1071,10 @@ pub(crate) fn prepare_line_crops(gray: &GrayImage) -> PreparedLine {
 }
 
 impl PreparedLine {
-    pub(crate) fn detection_image(&self) -> Option<&GrayImage> {
+    pub(crate) const fn detection_image(&self) -> Option<&GrayImage> {
         match self {
             Self::Passthrough(_) => None,
-            Self::Masked { strong, .. } => Some(strong),
+            Self::Masked { strong, .. } => strong.as_ref(),
         }
     }
 
@@ -973,8 +1151,8 @@ impl PreparedLine {
 
 fn crop_bands(
     read: GrayImage,
-    ink: &[bool],
-    soft: &[bool],
+    ink: &BitMask,
+    soft: &BitMask,
     height: usize,
     bands: &[(usize, usize)],
 ) -> Vec<GrayImage> {
@@ -988,8 +1166,8 @@ fn crop_bands(
 
 fn for_each_band_crop<F>(
     read: GrayImage,
-    ink: &[bool],
-    soft: &[bool],
+    ink: &BitMask,
+    soft: &BitMask,
     height: usize,
     bands: &[(usize, usize)],
     mut visit: F,
@@ -1030,8 +1208,8 @@ where
 
 fn crop_band(
     read: &GrayImage,
-    ink: &[bool],
-    soft: &[bool],
+    ink: &BitMask,
+    soft: &BitMask,
     band: (usize, usize),
     limits: (usize, usize),
     is_first: bool,
@@ -1043,7 +1221,7 @@ fn crop_band(
     let mut first_col: Option<usize> = None;
     let mut last_col: usize = 0;
     for x in 0..width {
-        if (top..bottom).any(|y| ink[y * width + x]) {
+        if (top..bottom).any(|y| ink.get(y * width + x)) {
             if first_col.is_none() {
                 first_col = Some(x);
             }
@@ -1062,19 +1240,23 @@ fn crop_band(
     let min_t = up.max(top.saturating_sub(grow));
     let max_b = down.min(bottom + grow);
 
-    while t > min_t && ((left..right).filter(|&x| soft[(t - 1) * width + x]).count() as f32) >= need
+    while t > min_t
+        && ((left..right)
+            .filter(|&x| soft.get((t - 1) * width + x))
+            .count() as f32)
+            >= need
     {
         t -= 1;
     }
-    while b < max_b && ((left..right).filter(|&x| soft[b * width + x]).count() as f32) >= need {
+    while b < max_b && ((left..right).filter(|&x| soft.get(b * width + x)).count() as f32) >= need {
         b += 1;
     }
     let min_l = c0.saturating_sub(grow);
     let max_r = width.min(c1 + grow);
-    while left > min_l && (t..b).any(|y| soft[y * width + (left - 1)]) {
+    while left > min_l && (t..b).any(|y| soft.get(y * width + (left - 1))) {
         left -= 1;
     }
-    while right < max_r && (t..b).any(|y| soft[y * width + right]) {
+    while right < max_r && (t..b).any(|y| soft.get(y * width + right)) {
         right += 1;
     }
 
@@ -1106,39 +1288,74 @@ fn crop_band(
     Some(pad_to_paper(crop, pad_t, pad_b, pad_l, pad_r))
 }
 
-fn median_3x3(src: &GrayImage) -> GrayImage {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let raw = src.as_raw();
-    let mut dst = vec![0_u8; w * h];
-    let mut win = [0_u8; 9];
-    for y in 0..h {
-        let ym1 = y.saturating_sub(1);
-        let yp1 = (y + 1).min(h - 1);
-        for x in 0..w {
-            let xm1 = x.saturating_sub(1);
-            let xp1 = (x + 1).min(w - 1);
-            win[0] = raw[ym1 * w + xm1];
-            win[1] = raw[ym1 * w + x];
-            win[2] = raw[ym1 * w + xp1];
-            win[3] = raw[y * w + xm1];
-            win[4] = raw[y * w + x];
-            win[5] = raw[y * w + xp1];
-            win[6] = raw[yp1 * w + xm1];
-            win[7] = raw[yp1 * w + x];
-            win[8] = raw[yp1 * w + xp1];
-            win.select_nth_unstable(4);
-            dst[y * w + x] = win[4];
-        }
-    }
-    GrayImage::from_raw(w as u32, h as u32, dst).expect("matching median buffer")
-}
-
-fn otsu_threshold(src: &GrayImage) -> u8 {
-    let mut hist = [0_u64; 256];
-    for &v in src.as_raw() {
+fn gray_histogram(raw: &[u8]) -> [usize; 256] {
+    let mut hist = [0_usize; 256];
+    for &v in raw {
         hist[usize::from(v)] += 1;
     }
-    let total = src.as_raw().len() as f64;
+    hist
+}
+
+#[inline]
+fn median_3x3_pixel(raw: &[u8], w: usize, h: usize, x: usize, y: usize) -> u8 {
+    let ym1 = y.saturating_sub(1);
+    let yp1 = (y + 1).min(h - 1);
+    let xm1 = x.saturating_sub(1);
+    let xp1 = (x + 1).min(w - 1);
+    let mut win = [
+        raw[ym1 * w + xm1],
+        raw[ym1 * w + x],
+        raw[ym1 * w + xp1],
+        raw[y * w + xm1],
+        raw[y * w + x],
+        raw[y * w + xp1],
+        raw[yp1 * w + xm1],
+        raw[yp1 * w + x],
+        raw[yp1 * w + xp1],
+    ];
+    win.select_nth_unstable(4);
+    win[4]
+}
+
+fn median_3x3_histogram(src: &GrayImage) -> [usize; 256] {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let raw = src.as_raw();
+    let mut hist = [0_usize; 256];
+    for y in 0..h {
+        for x in 0..w {
+            hist[usize::from(median_3x3_pixel(raw, w, h, x, y))] += 1;
+        }
+    }
+    hist
+}
+
+fn median_3x3_mask(src: &GrayImage, threshold: f32) -> BitMask {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let raw = src.as_raw();
+    let mut mask = BitMask::new(w * h);
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            if f32::from(median_3x3_pixel(raw, w, h, x, y)) <= threshold {
+                mask.set(row_off + x);
+            }
+        }
+    }
+    mask
+}
+
+fn threshold_mask(raw: &[u8], threshold: f32) -> BitMask {
+    let mut mask = BitMask::new(raw.len());
+    for (idx, &v) in raw.iter().enumerate() {
+        if f32::from(v) <= threshold {
+            mask.set(idx);
+        }
+    }
+    mask
+}
+
+fn otsu_from_hist(hist: &[usize; 256], len: usize) -> u8 {
+    let total = len as f64;
     let sum_all: f64 = hist
         .iter()
         .enumerate()
@@ -1170,56 +1387,60 @@ fn otsu_threshold(src: &GrayImage) -> u8 {
     best_t
 }
 
-fn joined_components(mask: &[bool], seeds: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = seeds.to_vec();
-    let mut visited = vec![false; w * h];
-    let mut queue = VecDeque::new();
-    for i in 0..(w * h) {
-        if seeds[i] && mask[i] {
-            visited[i] = true;
-            queue.push_back(i);
+/// Connected-component flood fill over `strong_raw[i] <= threshold` seeded from `seeds`,
+/// using a bit-packed output mask and a compact `u32` DFS stack so only non-seed pixels of
+/// one component are buffered at a time.
+fn joined_components_threshold(
+    strong_raw: &[u8],
+    threshold: f32,
+    seeds: &BitMask,
+    w: usize,
+    h: usize,
+) -> BitMask {
+    let len = w * h;
+    let mut out = seeds.clone();
+    let mut stack: Vec<u32> = Vec::new();
+    for start in 0..len {
+        if !seeds.get(start) || f32::from(strong_raw[start]) > threshold {
+            continue;
+        }
+        stack.push(start as u32);
+        while let Some(idx_u32) = stack.pop() {
+            let idx = idx_u32 as usize;
+            let y = idx / w;
+            let x = idx % w;
+            let y_lo = y.saturating_sub(1);
+            let y_hi = (y + 1).min(h - 1);
+            let x_lo = x.saturating_sub(1);
+            let x_hi = (x + 1).min(w - 1);
+            for ny in y_lo..=y_hi {
+                let row_off = ny * w;
+                for nx in x_lo..=x_hi {
+                    let nidx = row_off + nx;
+                    if !out.get(nidx) && f32::from(strong_raw[nidx]) <= threshold {
+                        out.set(nidx);
+                        stack.push(nidx as u32);
+                    }
+                }
+            }
         }
     }
-    while let Some(idx) = queue.pop_front() {
-        out[idx] = true;
-        let y = idx / w;
-        let x = idx % w;
-        for dy in -1_isize..=1 {
-            let ny = y as isize + dy;
-            if ny < 0 || ny >= h as isize {
-                continue;
-            }
-            for dx in -1_isize..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let nx = x as isize + dx;
-                if nx < 0 || nx >= w as isize {
-                    continue;
-                }
-                let nidx = ny as usize * w + nx as usize;
-                if mask[nidx] && !visited[nidx] {
-                    visited[nidx] = true;
-                    queue.push_back(nidx);
-                }
-            }
-        }
-    }
-    let out_sum = out.iter().filter(|&&b| b).count();
-    let seed_sum = seeds.iter().filter(|&&b| b).count().max(1);
-    if (out_sum as f32 / (w * h).max(1) as f32) > 0.3 && out_sum > 3 * seed_sum {
-        seeds.to_vec()
+    let out_sum = out.count_ones();
+    let seed_sum = seeds.count_ones().max(1);
+    if (out_sum as f32 / len.max(1) as f32) > 0.3 && out_sum > 3 * seed_sum {
+        seeds.clone()
     } else {
         out
     }
 }
 
-fn text_bands(ink: &[bool], w: usize, h: usize) -> Vec<(usize, usize)> {
+fn text_bands(ink: &BitMask, w: usize, h: usize) -> Vec<(usize, usize)> {
     let thresh = (MIN_INK_RATIO * w as f32).max(1.0);
     let mut runs = Vec::new();
     let mut start: Option<usize> = None;
     for y in 0..h {
-        let count = (0..w).filter(|&x| ink[y * w + x]).count() as f32;
+        let row_off = y * w;
+        let count = (0..w).filter(|&x| ink.get(row_off + x)).count() as f32;
         if count > thresh {
             if start.is_none() {
                 start = Some(y);
@@ -1281,28 +1502,55 @@ fn text_bands(ink: &[bool], w: usize, h: usize) -> Vec<(usize, usize)> {
     if full.is_empty() { bands } else { full }
 }
 
-fn ink_in_boxes(boxes: &[Box2D], ink: &[bool], w: usize, h: usize) -> f32 {
-    let total = ink.iter().filter(|&&b| b).count();
-    if total == 0 {
+fn ink_in_boxes(boxes: &[Box2D], ink: &BitMask, w: usize, h: usize) -> f32 {
+    let total = ink.count_ones();
+    if total == 0 || boxes.is_empty() {
         return 0.0;
     }
-    let mut inside = vec![false; w * h];
-    for b in boxes {
-        let y0 = (b.y0.max(0.0) as usize).min(h);
-        let y1 = (b.y1.ceil().max(0.0) as usize).min(h);
-        let x0 = (b.x0.max(0.0) as usize).min(w);
-        let x1 = (b.x1.ceil().max(0.0) as usize).min(w);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                inside[y * w + x] = true;
+    let rects: Vec<(usize, usize, usize, usize)> = boxes
+        .iter()
+        .filter_map(|b| {
+            let y0 = (b.y0.max(0.0) as usize).min(h);
+            let y1 = (b.y1.ceil().max(0.0) as usize).min(h);
+            let x0 = (b.x0.max(0.0) as usize).min(w);
+            let x1 = (b.x1.ceil().max(0.0) as usize).min(w);
+            (y0 < y1 && x0 < x1).then_some((x0, y0, x1, y1))
+        })
+        .collect();
+    if rects.is_empty() {
+        return 0.0;
+    }
+    let mut hit = 0_usize;
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(rects.len());
+    for y in 0..h {
+        spans.clear();
+        for &(x0, y0, x1, y1) in &rects {
+            if y >= y0 && y < y1 {
+                spans.push((x0, x1));
             }
         }
+        if spans.is_empty() {
+            continue;
+        }
+        spans.sort_unstable();
+        let mut cur_x0 = spans[0].0;
+        let mut cur_x1 = spans[0].1;
+        let row_off = y * w;
+        for &(x0, x1) in &spans[1..] {
+            if x0 <= cur_x1 {
+                cur_x1 = cur_x1.max(x1);
+            } else {
+                hit += (cur_x0..cur_x1).filter(|&x| ink.get(row_off + x)).count();
+                cur_x0 = x0;
+                cur_x1 = x1;
+            }
+        }
+        hit += (cur_x0..cur_x1).filter(|&x| ink.get(row_off + x)).count();
     }
-    let hit = ink.iter().zip(&inside).filter(|&(&a, &b)| a && b).count();
     hit as f32 / total as f32
 }
 
-fn finder_rows(boxes: &[Box2D], ink: &[bool], w: usize, h: usize) -> Vec<(usize, usize)> {
+fn finder_rows(boxes: &[Box2D], ink: &BitMask, w: usize, h: usize) -> Vec<(usize, usize)> {
     let mut sorted = boxes.to_vec();
     sorted.sort_by(|a, b| b.height().total_cmp(&a.height()));
     let mut rows: Vec<(f32, f32)> = Vec::new();
@@ -1355,7 +1603,8 @@ fn finder_rows(boxes: &[Box2D], ink: &[bool], w: usize, h: usize) -> Vec<(usize,
         let mut first: Option<usize> = None;
         let mut last: usize = 0;
         for y in top..bottom {
-            if (0..w).any(|x| ink[y * w + x]) {
+            let row_off = y * w;
+            if (0..w).any(|x| ink.get(row_off + x)) {
                 if first.is_none() {
                     first = Some(y);
                 }
@@ -1548,15 +1797,15 @@ mod tests {
     #[test]
     fn finder_rows_and_ink_in_boxes_split_touching_detected_rows() {
         let (w, h) = (200, 100);
-        let mut ink = vec![false; w * h];
+        let mut ink = BitMask::new(w * h);
         for y in 15..35 {
             for x in 20..180 {
-                ink[y * w + x] = true;
+                ink.set(y * w + x);
             }
         }
         for y in 60..80 {
             for x in 20..180 {
-                ink[y * w + x] = true;
+                ink.set(y * w + x);
             }
         }
         let boxes = [
@@ -1803,6 +2052,55 @@ mod tests {
         assert_eq!(
             to_gray(&rgba).into_raw(),
             to_gray(&DynamicImage::ImageRgba8(rgba.to_rgba8())).into_raw()
+        );
+    }
+
+    #[test]
+    fn bitpacked_line_crop_helpers_preserve_connectivity_and_drop_unused_strong() {
+        // Verify 8-connected flood fill keeps diagonal bridges, skips unseeded components,
+        // and preserves seed-only pixels where mask is false.
+        let (w, h) = (8, 8);
+        let mut raw = vec![240_u8; w * h];
+        // Diagonal bridge from seed (1,1) to (3,3), plus disconnected dark pixel at (6,6).
+        for &(x, y) in &[(1, 1), (2, 2), (3, 3), (6, 6)] {
+            raw[y * w + x] = 20;
+        }
+        let mut seeds = BitMask::new(w * h);
+        seeds.set(w + 1); // (1,1) in mask
+        seeds.set(5); // (5,0) seed outside mask: stays set, does not expand
+        let out = joined_components_threshold(&raw, 50.0, &seeds, w, h);
+        assert!(out.get(w + 1));
+        assert!(out.get(2 * w + 2));
+        assert!(out.get(3 * w + 3));
+        assert!(out.get(5));
+        assert!(!out.get(6 * w + 6));
+
+        // Overlapping boxes in `ink_in_boxes` must not double-count ink pixels.
+        let boxes = [
+            Box2D::new(0.0, 0.0, 5.0, 5.0),
+            Box2D::new(1.0, 1.0, 6.0, 5.0),
+        ];
+        assert!((ink_in_boxes(&boxes, &out, w, h) - 0.75).abs() < 1e-6);
+
+        // `prepare_line_crops_owned(..., false)` drops `strong` while matching crops bit-for-bit.
+        let mut img = GrayImage::from_pixel(240, 120, Luma([245]));
+        for y in 20..40 {
+            for x in 30..210 {
+                img.put_pixel(x, y, Luma([15]));
+            }
+        }
+        for y in 75..95 {
+            for x in 30..210 {
+                img.put_pixel(x, y, Luma([15]));
+            }
+        }
+        let with_strong = prepare_line_crops_owned(img.clone(), true);
+        let without_strong = prepare_line_crops_owned(img, false);
+        assert!(with_strong.detection_image().is_some());
+        assert!(without_strong.detection_image().is_none());
+        assert_eq!(
+            with_strong.finish_split(None),
+            without_strong.finish_split(None)
         );
     }
 }

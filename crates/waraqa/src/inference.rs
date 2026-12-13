@@ -15,8 +15,8 @@ use crate::error::{Error, Result};
 use crate::models::{LINES_FILE, Model};
 use crate::order::{Box2D, median_sorted, order_lines};
 use crate::preprocess::{
-    MIN_LINE_WIDTH, line_crop, normalize_contrast, prepare_line_crops, scale_to_height, to_gray,
-    validate_image_dimensions,
+    MIN_LINE_WIDTH, line_crop, normalize_contrast, normalize_contrast_owned,
+    prepare_line_crops_owned, scale_to_height, to_gray, validate_image_dimensions,
 };
 use crate::runtime;
 use crate::text_lines::LineDetector;
@@ -279,17 +279,17 @@ impl Waraqa {
             match crop {
                 LineCrop::None => self.stage_line_crop(
                     image_idx,
-                    &normalize_contrast(&gray),
+                    &normalize_contrast_owned(gray),
                     &mut staging,
                     &mut accumulators,
                 )?,
                 LineCrop::Single => {
-                    for c in prepare_line_crops(&gray).finish_single() {
+                    for c in prepare_line_crops_owned(gray, false).finish_single() {
                         self.stage_line_crop(image_idx, &c, &mut staging, &mut accumulators)?;
                     }
                 }
                 LineCrop::AutoSplit => {
-                    let prepared = prepare_line_crops(&gray);
+                    let prepared = prepare_line_crops_owned(gray, self.lines.is_some());
                     let detected = match (self.lines.as_mut(), prepared.detection_image()) {
                         (Some(detector), Some(img)) => Some(detector.detect(img)?),
                         _ => None,
@@ -1104,7 +1104,7 @@ mod tests {
         let mut peak_staged_lines = 0_usize;
         let mut peak_staged_elements = 0_usize;
 
-        prepare_line_crops(&img)
+        crate::preprocess::prepare_line_crops(&img)
             .for_each_split_crop(None, |crop| {
                 let scaled = scale_to_height(&crop, DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH);
                 staging.elements = staging.elements.saturating_add(scaled.1.len());
