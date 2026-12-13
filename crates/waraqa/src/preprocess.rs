@@ -51,6 +51,12 @@ const FAINT: f32 = 100.0;
 const FINDER_INK: f32 = 0.6;
 const MIN_INK_RATIO: f32 = 0.003;
 
+fn bt601_luma(red: f32, green: f32, blue: f32) -> u8 {
+    (0.299 * red + 0.587 * green + 0.114 * blue)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
 pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
     if let DynamicImage::ImageLuma8(g) = image {
         let (width, height) = g.dimensions();
@@ -62,6 +68,9 @@ pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
         return GrayImage::from_raw(width, height, g.as_raw()[..expected].to_vec())
             .expect("truncated grayscale buffer matches dimensions");
     }
+    if matches!(image, DynamicImage::ImageLuma16(_)) {
+        return image.to_luma8();
+    }
     if image.color().has_alpha() {
         let rgba = image.to_rgba8();
         let (width, height) = rgba.dimensions();
@@ -71,13 +80,23 @@ pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
             let red = f32::from(px[0]) * alpha + 255.0 * (1.0 - alpha);
             let green = f32::from(px[1]) * alpha + 255.0 * (1.0 - alpha);
             let blue = f32::from(px[2]) * alpha + 255.0 * (1.0 - alpha);
-            *dst = (0.299 * red + 0.587 * green + 0.114 * blue)
-                .round()
-                .clamp(0.0, 255.0) as u8;
+            *dst = bt601_luma(red, green, blue);
         }
         return out;
     }
-    image.to_luma8()
+    let rgb_owned;
+    let rgb = if let DynamicImage::ImageRgb8(img) = image {
+        img
+    } else {
+        rgb_owned = image.to_rgb8();
+        &rgb_owned
+    };
+    let (width, height) = rgb.dimensions();
+    let mut out = GrayImage::new(width, height);
+    for (dst, px) in out.as_mut().iter_mut().zip(rgb.pixels()) {
+        *dst = bt601_luma(f32::from(px[0]), f32::from(px[1]), f32::from(px[2]));
+    }
+    out
 }
 
 fn percentile_u8(pixels: &[u8], pct: f32) -> f32 {
@@ -1137,6 +1156,36 @@ mod tests {
         let gray = to_gray(&DynamicImage::ImageRgba8(rgba));
         assert_eq!(gray.get_pixel(0, 0)[0], 255);
         assert_eq!(gray.get_pixel(1, 1)[0], 0);
+    }
+
+    #[test]
+    fn to_gray_matches_bt601_between_rgb_opaque_rgba_and_16bit() {
+        let colors = [[0_u8, 255, 0], [255, 154, 255], [255, 0, 0], [0, 0, 255]];
+        let mut rgb = image::RgbImage::new(colors.len() as u32, 1);
+        let mut rgba = RgbaImage::new(colors.len() as u32, 1);
+        let mut rgb16 =
+            image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(colors.len() as u32, 1);
+        for (x, [r, g, b]) in colors.into_iter().enumerate() {
+            rgb.put_pixel(x as u32, 0, image::Rgb([r, g, b]));
+            rgba.put_pixel(x as u32, 0, Rgba([r, g, b, 255]));
+            rgb16.put_pixel(
+                x as u32,
+                0,
+                image::Rgb([u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257]),
+            );
+        }
+        let gray_rgb = to_gray(&DynamicImage::ImageRgb8(rgb));
+        let gray_rgba = to_gray(&DynamicImage::ImageRgba8(rgba));
+        let gray_rgb16 = to_gray(&DynamicImage::ImageRgb16(rgb16));
+        assert_eq!(gray_rgb, gray_rgba);
+        assert_eq!(gray_rgb, gray_rgb16);
+        // BT.601 distinguishes (0, 255, 0) [150] from (255, 154, 255) [196], unlike BT.709.
+        assert_eq!(gray_rgb.get_pixel(0, 0)[0], 150);
+        assert_eq!(gray_rgb.get_pixel(1, 0)[0], 196);
+
+        let luma16 = image::ImageBuffer::from_pixel(2, 2, Luma([0x8080_u16]));
+        let gray_luma16 = to_gray(&DynamicImage::ImageLuma16(luma16));
+        assert_eq!(gray_luma16.get_pixel(0, 0)[0], 0x80);
     }
 
     #[test]
