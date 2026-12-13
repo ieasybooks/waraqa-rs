@@ -756,6 +756,8 @@ impl WebpBitstream {
 }
 
 const VP8L_DECODER_OVERHEAD: u64 = 16 * 1024;
+/// Fixed overhead of the CLI's 8 KiB `BufReader` plus `image-webp`'s chunk index and decoder state.
+const WEBP_READER_OVERHEAD: u64 = 10 * 1024;
 const VP8L_CODE_LENGTH_CODES: usize = 19;
 const VP8L_CODE_LENGTH_ORDER: [usize; VP8L_CODE_LENGTH_CODES] = [
     17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -1823,6 +1825,16 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
     Some(summary)
 }
 
+fn webp_lossy_yuv_bytes(width: u32, height: u32) -> u64 {
+    let mb_w = u64::from(width.div_ceil(16));
+    let mb_h = u64::from(height.div_ceil(16));
+    let yuv_planes = mb_w.saturating_mul(mb_h).saturating_mul(384);
+    let lossy_borders = u64::from(width)
+        .saturating_add(mb_w.saturating_mul(48))
+        .saturating_add(8 * 1024);
+    yuv_planes.saturating_add(lossy_borders)
+}
+
 fn webp_bitstream_scratch<R: Read + Seek>(
     reader: &mut R,
     width: u32,
@@ -1857,17 +1869,10 @@ fn webp_bitstream_scratch<R: Read + Seek>(
         } => {
             // `image-webp` allocates Y/U/V on a 16x16 macroblock grid (`lossy/mod.rs:539-555`:
             // 256 + 64 + 64 = 384 bytes per macroblock) plus per-row borders, live alongside the
-            // output buffer. With `ALPH`, `read_alpha_chunk` allocates the 1x alpha plane; when
-            // compression method 1 (lossless) is used, it keeps a 4x RGBA temp buffer and
-            // `LosslessDecoder::transforms` live alongside both `decode_frame`'s transient
-            // Huffman/color-cache buffers and (afterwards) the 1x green alpha plane (`extended.rs:285-296`).
-            let mb_w = u64::from(width.div_ceil(16));
-            let mb_h = u64::from(height.div_ceil(16));
-            let yuv_planes = mb_w.saturating_mul(mb_h).saturating_mul(384);
-            let lossy_borders = u64::from(width)
-                .saturating_add(mb_w.saturating_mul(48))
-                .saturating_add(8 * 1024);
-            let yuv_bytes = yuv_planes.saturating_add(lossy_borders);
+            // output buffer. For still `VP8 + ALPH`, `frame` stays live while `read_alpha_chunk`
+            // allocates the 1x alpha plane (and, when compressed, its 4x RGBA temp and
+            // `LosslessDecoder` scratch, `decoder.rs:699-716`, `extended.rs:285-296`).
+            let yuv_bytes = webp_lossy_yuv_bytes(width, height);
             let alph_bytes = if !has_alph {
                 0
             } else if alph_compressed {
@@ -1889,6 +1894,79 @@ fn webp_bitstream_scratch<R: Read + Seek>(
         }
         WebpBitstream::Unknown => 0,
     }
+}
+
+/// Computes the peak non-output heap usage across the sequential stages of `image-webp`'s
+/// animated first-frame `read_frame()` (`decoder.rs:794-898`): codec decode runs before the
+/// animation canvas is allocated and releases codec scratch once the decoded frame is produced.
+fn webp_animated_first_frame_scratch<R: Read + Seek>(
+    reader: &mut R,
+    summary: &WebpChunkSummary,
+    canvas_pixels: u64,
+) -> u64 {
+    let canvas_rgba = canvas_pixels.saturating_mul(4);
+    let (fw, fh) = summary
+        .first_frame_dims
+        .unwrap_or((summary.canvas_w, summary.canvas_h));
+    let frame_pixels = u64::from(fw).saturating_mul(u64::from(fh));
+    let frame_buf = frame_pixels.saturating_mul(summary.first_frame_bpp);
+    let composite_stage = canvas_rgba
+        .saturating_add(frame_buf)
+        .saturating_add(WEBP_READER_OVERHEAD);
+    if canvas_pixels > MAX_DECODE_PIXELS || frame_pixels > MAX_DECODE_PIXELS {
+        return composite_stage;
+    }
+
+    let decode_stage = match summary.first_frame_bitstream {
+        WebpBitstream::Lossless => {
+            let vp8l = summary.first_frame_vp8l_chunk.map_or(
+                Vp8lScratch {
+                    transforms: VP8L_DECODER_OVERHEAD,
+                    decode_peak: 0,
+                },
+                |span| inspect_vp8l_chunk(reader, span, fw, fh),
+            );
+            frame_buf
+                .saturating_add(vp8l.transforms)
+                .saturating_add(vp8l.decode_peak)
+        }
+        WebpBitstream::Lossy {
+            has_alph,
+            alph_compressed,
+        } => {
+            let yuv_bytes = webp_lossy_yuv_bytes(fw, fh);
+            if has_alph {
+                // `read_alpha_chunk` completes and drops its 4x RGBA temporary and VP8L decoder
+                // before `Vp8Decoder::decode_frame` runs (`decoder.rs:822-857`).
+                let alpha_stage = if alph_compressed {
+                    let vp8l = summary.first_frame_alph_chunk.map_or(
+                        Vp8lScratch {
+                            transforms: VP8L_DECODER_OVERHEAD,
+                            decode_peak: 0,
+                        },
+                        |span| inspect_vp8l_chunk(reader, span, fw, fh),
+                    );
+                    frame_pixels
+                        .saturating_mul(4)
+                        .saturating_add(vp8l.transforms)
+                        .saturating_add(frame_pixels.max(vp8l.decode_peak))
+                } else {
+                    frame_pixels.saturating_add(WEBP_READER_OVERHEAD)
+                };
+                let color_stage = frame_pixels
+                    .saturating_add(yuv_bytes)
+                    .saturating_add(frame_buf)
+                    .saturating_add(WEBP_READER_OVERHEAD);
+                alpha_stage.max(color_stage)
+            } else {
+                frame_buf
+                    .saturating_add(yuv_bytes)
+                    .saturating_add(WEBP_READER_OVERHEAD)
+            }
+        }
+        WebpBitstream::Unknown => frame_buf.saturating_add(WEBP_READER_OVERHEAD),
+    };
+    decode_stage.max(composite_stage)
 }
 
 /// Estimates `image-webp`'s internal frame, canvas, and scratch buffers (and caps unbudgeted
@@ -1919,31 +1997,7 @@ fn inspect_webp_decode_scratch<R: Read + Seek>(
 
     let canvas_pixels = u64::from(summary.canvas_w).saturating_mul(u64::from(summary.canvas_h));
     let scratch = if summary.is_animated {
-        // `image-webp` keeps the full RGBA canvas and the decoded first frame buffer live
-        // simultaneously alongside the caller's output buffer during `read_image`.
-        let canvas_rgba = canvas_pixels.saturating_mul(4);
-        let (fw, fh) = summary
-            .first_frame_dims
-            .unwrap_or((summary.canvas_w, summary.canvas_h));
-        let frame_pixels = u64::from(fw).saturating_mul(u64::from(fh));
-        let frame_buf = frame_pixels.saturating_mul(summary.first_frame_bpp);
-        let frame_scratch =
-            if canvas_pixels <= MAX_DECODE_PIXELS && frame_pixels <= MAX_DECODE_PIXELS {
-                webp_bitstream_scratch(
-                    reader,
-                    fw,
-                    fh,
-                    summary.first_frame_bpp == 4,
-                    summary.first_frame_bitstream,
-                    summary.first_frame_vp8l_chunk,
-                    summary.first_frame_alph_chunk,
-                )
-            } else {
-                0
-            };
-        canvas_rgba
-            .saturating_add(frame_buf)
-            .saturating_add(frame_scratch)
+        webp_animated_first_frame_scratch(reader, &summary, canvas_pixels)
     } else if canvas_pixels <= MAX_DECODE_PIXELS {
         webp_bitstream_scratch(
             reader,
@@ -3683,7 +3737,7 @@ mod tests {
             anim_8000.len() as u64,
         )
         .unwrap();
-        assert_eq!(anim_scratch, 512_000_000);
+        assert_eq!(anim_scratch, 512_000_000 + WEBP_READER_OVERHEAD);
         assert!(
             validate_decode_budget(
                 Path::new("animation-8000.webp"),
@@ -3739,7 +3793,7 @@ mod tests {
             anim_360.len() as u64,
         )
         .unwrap();
-        assert_eq!(small_scratch, 360 * 360 * 8);
+        assert_eq!(small_scratch, 360 * 360 * 8 + WEBP_READER_OVERHEAD);
 
         // Oversized EXIF chunk (> 64 MiB) is rejected before `WebPDecoder::orientation()`.
         let mut huge_exif = Vec::new();
@@ -4230,6 +4284,105 @@ mod tests {
         let measured = vp8l_huffman_tree_heap_bytes(&long_lengths).unwrap();
         assert_eq!(measured, built.heap_bytes());
         assert!(measured > (1 << VP8L_MAX_TABLE_BITS) * 2);
+    }
+
+    #[test]
+    fn inspect_webp_decode_scratch_uses_stage_maximum_for_animated_first_frame() {
+        let build_animated = |w: u32, h: u32, has_alpha: bool, sub_chunks: &[([u8; 4], &[u8])]| {
+            let mut vp8x = [0_u8; 10];
+            vp8x[0] = 0x02 | if has_alpha { 0x10 } else { 0x00 };
+            let wm1 = (w - 1).to_le_bytes();
+            let hm1 = (h - 1).to_le_bytes();
+            vp8x[4..7].copy_from_slice(&wm1[..3]);
+            vp8x[7..10].copy_from_slice(&hm1[..3]);
+            let mut anmf = vec![0_u8; 16];
+            anmf[6..9].copy_from_slice(&wm1[..3]);
+            anmf[9..12].copy_from_slice(&hm1[..3]);
+            for &(fourcc, payload) in sub_chunks {
+                push_riff_chunk(&mut anmf, fourcc, payload);
+            }
+            let mut chunks = Vec::new();
+            push_riff_chunk(&mut chunks, *b"VP8X", &vp8x);
+            push_riff_chunk(&mut chunks, *b"ANMF", &anmf);
+            wrap_webp(&chunks)
+        };
+        let mut bw = TestBitWriter::new();
+        bw.push(0, 1);
+        bw.push(0, 1);
+        bw.push(0, 1);
+        for sym in [0_u16, 0, 0, 255, 0] {
+            bw.push_single_tree(sym);
+        }
+        let simple_bits = bw.finish();
+        let mut compressed_alph = vec![0x01];
+        compressed_alph.extend_from_slice(&simple_bits);
+        let dummy_vp8 = [0_u8; 16];
+        let dims = (7_552_u32 - 1) | ((5_924_u32 - 1) << 14) | (1 << 28);
+        let mut vp8l_7552 = vec![0x2f];
+        vp8l_7552.extend_from_slice(&dims.to_le_bytes());
+        vp8l_7552.extend_from_slice(&simple_bits);
+
+        let cases = [
+            (
+                "bars-5600.webp",
+                5_600_u32,
+                5_600_u32,
+                5_600_u64 * 5_600 * 4,
+                build_animated(
+                    5_600,
+                    5_600,
+                    true,
+                    &[(*b"ALPH", &compressed_alph), (*b"VP8 ", &dummy_vp8)],
+                ),
+                true,
+            ),
+            (
+                "solid-vp8-opaque-7000.webp",
+                7_000,
+                7_000,
+                7_000 * 7_000 * 3,
+                build_animated(7_000, 7_000, false, &[(*b"VP8 ", &dummy_vp8)]),
+                true,
+            ),
+            (
+                "solid-vp8l-alpha-7552.webp",
+                7_552,
+                5_924,
+                7_552 * 5_924 * 4,
+                build_animated(7_552, 5_924, true, &[(*b"VP8L", &vp8l_7552)]),
+                true,
+            ),
+            (
+                "anim-8000.webp",
+                8_000,
+                8_000,
+                8_000 * 8_000 * 4,
+                build_animated(8_000, 8_000, true, &[(*b"VP8 ", &dummy_vp8)]),
+                false,
+            ),
+        ];
+        for (name, w, h, total_bytes, data, expect_ok) in cases {
+            let scratch = inspect_webp_decode_scratch(
+                Path::new(name),
+                &mut io::Cursor::new(&data),
+                data.len() as u64,
+            )
+            .unwrap();
+            let res = validate_decode_budget(
+                Path::new(name),
+                w,
+                h,
+                total_bytes,
+                Orientation::NoTransforms,
+                0,
+                scratch,
+            );
+            assert_eq!(
+                res.is_ok(),
+                expect_ok,
+                "{name}: scratch={scratch} res={res:?}"
+            );
+        }
     }
 
     #[test]
