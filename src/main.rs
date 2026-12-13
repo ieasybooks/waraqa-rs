@@ -724,6 +724,163 @@ fn inspect_jpeg_decode_scratch<R: Read + Seek>(path: &Path, reader: &mut R) -> a
     Ok(frame_scratch.saturating_add(summary.retained_metadata_bytes))
 }
 
+#[derive(Clone, Copy)]
+enum WebpBitstream {
+    Unknown,
+    Lossless,
+    Lossy { has_alph: bool },
+}
+
+struct WebpChunkSummary {
+    canvas_w: u32,
+    canvas_h: u32,
+    is_animated: bool,
+    has_alpha: bool,
+    bitstream: WebpBitstream,
+    first_frame_dims: Option<(u32, u32)>,
+    first_frame_bpp: u64,
+    exif_bytes: u64,
+}
+
+fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<WebpChunkSummary> {
+    let mut riff = [0u8; 12];
+    if reader.read_exact(&mut riff).is_err() || &riff[0..4] != b"RIFF" || &riff[8..12] != b"WEBP" {
+        return None;
+    }
+
+    let mut summary = WebpChunkSummary {
+        canvas_w: 0,
+        canvas_h: 0,
+        is_animated: false,
+        has_alpha: false,
+        bitstream: WebpBitstream::Unknown,
+        first_frame_dims: None,
+        first_frame_bpp: 4,
+        exif_bytes: 0,
+    };
+    let mut header = [0u8; 8];
+
+    while reader.read_exact(&mut header).is_ok() {
+        let fourcc = [header[0], header[1], header[2], header[3]];
+        let size = u64::from(u32::from_le_bytes([
+            header[4], header[5], header[6], header[7],
+        ]));
+        let Ok(pos) = reader.stream_position() else {
+            break;
+        };
+        let next = pos.saturating_add(size.saturating_add(size & 1));
+
+        match &fourcc {
+            b"VP8X" if size >= 10 => {
+                let mut body = [0u8; 10];
+                if reader.read_exact(&mut body).is_ok() {
+                    summary.is_animated = (body[0] & 0x02) != 0;
+                    summary.has_alpha = (body[0] & 0x10) != 0;
+                    summary.canvas_w = u32::from_le_bytes([body[4], body[5], body[6], 0]) + 1;
+                    summary.canvas_h = u32::from_le_bytes([body[7], body[8], body[9], 0]) + 1;
+                }
+            }
+            b"ANMF" if size >= 24 && summary.first_frame_dims.is_none() => {
+                let mut hdr = [0u8; 24];
+                if reader.read_exact(&mut hdr).is_ok() {
+                    let fw = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], 0]) + 1;
+                    let fh = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], 0]) + 1;
+                    summary.first_frame_dims = Some((fw, fh));
+                    summary.first_frame_bpp = if &hdr[16..20] == b"VP8 " { 3 } else { 4 };
+                }
+            }
+            b"VP8L" if size >= 5 => {
+                summary.bitstream = WebpBitstream::Lossless;
+                let mut hdr = [0u8; 5];
+                if reader.read_exact(&mut hdr).is_ok() && hdr[0] == 0x2f {
+                    let bits = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                    if summary.canvas_w == 0 || summary.canvas_h == 0 {
+                        summary.canvas_w = (bits & 0x3fff) + 1;
+                        summary.canvas_h = ((bits >> 14) & 0x3fff) + 1;
+                    }
+                    if (bits & (1 << 28)) != 0 {
+                        summary.has_alpha = true;
+                    }
+                }
+            }
+            b"VP8 " if size >= 10 => {
+                let had_alph = matches!(summary.bitstream, WebpBitstream::Lossy { has_alph: true });
+                summary.bitstream = WebpBitstream::Lossy { has_alph: had_alph };
+                let mut hdr = [0u8; 10];
+                if reader.read_exact(&mut hdr).is_ok()
+                    && hdr[3..6] == [0x9d, 0x01, 0x2a]
+                    && (summary.canvas_w == 0 || summary.canvas_h == 0)
+                {
+                    summary.canvas_w = u32::from(u16::from_le_bytes([hdr[6], hdr[7]]) & 0x3fff);
+                    summary.canvas_h = u32::from(u16::from_le_bytes([hdr[8], hdr[9]]) & 0x3fff);
+                }
+            }
+            b"ALPH" => {
+                summary.bitstream = WebpBitstream::Lossy { has_alph: true };
+                summary.has_alpha = true;
+            }
+            b"EXIF" => {
+                summary.exif_bytes = summary.exif_bytes.max(size);
+            }
+            _ => {}
+        }
+
+        if (file_len > 0 && next > file_len) || reader.seek(io::SeekFrom::Start(next)).is_err() {
+            break;
+        }
+    }
+
+    Some(summary)
+}
+
+/// Estimates `image-webp`'s internal frame, canvas, and scratch buffers (and caps unbudgeted
+/// WebP EXIF metadata allocations before `WebPDecoder::orientation()`).
+fn inspect_webp_decode_scratch<R: Read + Seek>(
+    path: &Path,
+    reader: &mut R,
+    file_len: u64,
+) -> anyhow::Result<u64> {
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding WebP {}", path.display()))?;
+    let summary = scan_webp_chunks(reader, file_len);
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding WebP {}", path.display()))?;
+
+    let Some(summary) = summary else {
+        return Ok(0);
+    };
+    if summary.exif_bytes > MAX_PNG_METADATA_BYTES {
+        bail!(
+            "image {} WebP EXIF metadata size {} bytes exceeds metadata limit of {MAX_PNG_METADATA_BYTES} bytes",
+            path.display(),
+            summary.exif_bytes
+        );
+    }
+
+    let canvas_pixels = u64::from(summary.canvas_w).saturating_mul(u64::from(summary.canvas_h));
+    if summary.is_animated {
+        // `image-webp` keeps the full RGBA canvas and the decoded first frame buffer live
+        // simultaneously alongside the caller's output buffer during `read_image`.
+        let canvas_rgba = canvas_pixels.saturating_mul(4);
+        let (fw, fh) = summary
+            .first_frame_dims
+            .unwrap_or((summary.canvas_w, summary.canvas_h));
+        let frame_pixels = u64::from(fw).saturating_mul(u64::from(fh));
+        return Ok(canvas_rgba.saturating_add(frame_pixels.saturating_mul(summary.first_frame_bpp)));
+    }
+    match summary.bitstream {
+        WebpBitstream::Lossless if !summary.has_alpha => Ok(canvas_pixels.saturating_mul(4)),
+        WebpBitstream::Lossy { has_alph } => {
+            let yuv_bytes = canvas_pixels.saturating_mul(3) / 2;
+            let alph_bytes = if has_alph { canvas_pixels } else { 0 };
+            Ok(yuv_bytes.saturating_add(alph_bytes))
+        }
+        _ => Ok(0),
+    }
+}
+
 fn validate_decode_budget(
     path: &Path,
     width: u32,
@@ -832,6 +989,12 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
                 .with_context(|| format!("reserving PNG metadata buffer for {}", path.display()))?;
             reader_limits.max_alloc = Some(png_budget.decoder_alloc_limit);
             (png_budget.retained_bytes, 0)
+        }
+        Some(ImageFormat::WebP) => {
+            let mut buf_reader = reader.into_inner();
+            let scratch = inspect_webp_decode_scratch(path, &mut buf_reader, file_len)?;
+            reader = ImageReader::with_format(buf_reader, ImageFormat::WebP);
+            (0, scratch)
         }
         _ => (0, 0),
     };
@@ -1804,5 +1967,124 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn push_riff_chunk(out: &mut Vec<u8>, fourcc: [u8; 4], body: &[u8]) {
+        out.extend_from_slice(&fourcc);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+    }
+
+    fn wrap_webp(chunks: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + chunks.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(chunks);
+        out
+    }
+
+    #[test]
+    fn inspect_webp_decode_scratch_accounts_for_animated_canvas_still_vp8l_and_exif() {
+        let make_vp8x = |flags: u8, w: u32, h: u32| -> [u8; 10] {
+            let wm1 = (w - 1).to_le_bytes();
+            let hm1 = (h - 1).to_le_bytes();
+            [
+                flags, 0, 0, 0, wm1[0], wm1[1], wm1[2], hm1[0], hm1[1], hm1[2],
+            ]
+        };
+
+        // Animated 8000x8000 VP8L WebP: 256M canvas + 256M frame = 512M scratch (+ 192M RGB8 > 512 MiB).
+        let mut chunks = Vec::new();
+        push_riff_chunk(&mut chunks, *b"VP8X", &make_vp8x(0x02, 8_000, 8_000));
+        let mut anmf = vec![0u8; 24];
+        let wm1 = 7_999u32.to_le_bytes();
+        let hm1 = 7_999u32.to_le_bytes();
+        anmf[6..9].copy_from_slice(&wm1[..3]);
+        anmf[9..12].copy_from_slice(&hm1[..3]);
+        anmf[16..20].copy_from_slice(b"VP8L");
+        push_riff_chunk(&mut chunks, *b"ANMF", &anmf);
+        let anim_8000 = wrap_webp(&chunks);
+        let anim_scratch = inspect_webp_decode_scratch(
+            Path::new("animation-8000.webp"),
+            &mut io::Cursor::new(&anim_8000),
+            anim_8000.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(anim_scratch, 512_000_000);
+        assert!(
+            validate_decode_budget(
+                Path::new("animation-8000.webp"),
+                8_000,
+                8_000,
+                192_000_000,
+                Orientation::NoTransforms,
+                0,
+                anim_scratch,
+            )
+            .is_err()
+        );
+
+        // Still non-alpha 8000x8000 VP8L allocates a 256M RGBA buffer + 192M RGB8 = 448M <= 512 MiB.
+        let mut still_chunks = Vec::new();
+        let bits = 0x1f3f_u32 | (0x1f3f_u32 << 14);
+        let mut vp8l = [0u8; 5];
+        vp8l[0] = 0x2f;
+        vp8l[1..5].copy_from_slice(&bits.to_le_bytes());
+        push_riff_chunk(&mut still_chunks, *b"VP8L", &vp8l);
+        let still_8000 = wrap_webp(&still_chunks);
+        let still_scratch = inspect_webp_decode_scratch(
+            Path::new("still-8000.webp"),
+            &mut io::Cursor::new(&still_8000),
+            still_8000.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(still_scratch, 256_000_000);
+        validate_decode_budget(
+            Path::new("still-8000.webp"),
+            8_000,
+            8_000,
+            192_000_000,
+            Orientation::NoTransforms,
+            0,
+            still_scratch,
+        )
+        .unwrap();
+
+        // Animated 360x360 fits easily.
+        let mut small_chunks = Vec::new();
+        push_riff_chunk(&mut small_chunks, *b"VP8X", &make_vp8x(0x02, 360, 360));
+        let mut small_anmf = vec![0u8; 24];
+        let s359 = 359u32.to_le_bytes();
+        small_anmf[6..9].copy_from_slice(&s359[..3]);
+        small_anmf[9..12].copy_from_slice(&s359[..3]);
+        small_anmf[16..20].copy_from_slice(b"VP8L");
+        push_riff_chunk(&mut small_chunks, *b"ANMF", &small_anmf);
+        let anim_360 = wrap_webp(&small_chunks);
+        let small_scratch = inspect_webp_decode_scratch(
+            Path::new("animation-360.webp"),
+            &mut io::Cursor::new(&anim_360),
+            anim_360.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(small_scratch, 360 * 360 * 8);
+
+        // Oversized EXIF chunk (> 64 MiB) is rejected before `WebPDecoder::orientation()`.
+        let mut huge_exif = Vec::new();
+        huge_exif.extend_from_slice(b"RIFF");
+        huge_exif.extend_from_slice(&(100u32 << 20).to_le_bytes());
+        huge_exif.extend_from_slice(b"WEBP");
+        huge_exif.extend_from_slice(b"EXIF");
+        huge_exif.extend_from_slice(&(80u32 << 20).to_le_bytes());
+        let err = inspect_webp_decode_scratch(
+            Path::new("huge-exif.webp"),
+            &mut io::Cursor::new(&huge_exif),
+            0,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("WebP EXIF metadata"), "{err:#}");
     }
 }
