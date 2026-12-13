@@ -192,6 +192,134 @@ const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 /// (`JpegDecoder::new`), leaving headroom for `Vec` growth and decoded pixel buffers within
 /// `MAX_DECODE_BYTES`.
 const MAX_BUFFERED_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+/// Initial chunk buffer capacity used by `png` (`CHUNK_BUFFER_SIZE`), which doubles on growth.
+const PNG_CHUNK_BUFFER_INIT: u64 = 32 * 1024;
+/// Maximum peak allocation allowed for PNG ancillary metadata chunks (including `png`'s
+/// retained chunk buffer, parsed metadata clones, and `PngDecoder::orientation()` copies).
+const MAX_PNG_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on decompressed `iCCP` profile bytes inside `png::Decoder`.
+const MAX_PNG_ICCP_BYTES: u64 = 16 * 1024 * 1024;
+/// Extra headroom in `png::Limits` for a single decoded scanline (`65_536 * 8` bytes for RGBA16).
+const PNG_SCANLINE_HEADROOM: u64 = 1024 * 1024;
+
+struct PngMetadataBudget {
+    retained_bytes: u64,
+    decoder_alloc_limit: u64,
+}
+
+fn inspect_png_metadata<R: Read + Seek>(
+    path: &Path,
+    reader: &mut R,
+    file_len: u64,
+) -> anyhow::Result<PngMetadataBudget> {
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding PNG {}", path.display()))?;
+
+    let mut sig = [0u8; 8];
+    if reader.read_exact(&mut sig).is_err() || sig != PNG_SIGNATURE {
+        reader
+            .seek(io::SeekFrom::Start(0))
+            .with_context(|| format!("rewinding PNG {}", path.display()))?;
+        return Ok(PngMetadataBudget {
+            retained_bytes: 0,
+            decoder_alloc_limit: MAX_PNG_METADATA_BYTES,
+        });
+    }
+
+    let mut max_chunk_len = 0u64;
+    let mut exif_bytes = 0u64;
+    let mut text_bytes = 0u64;
+    let mut iccp_compressed_bytes = 0u64;
+    let mut has_iccp = false;
+    let mut header = [0u8; 8];
+
+    loop {
+        if reader.read_exact(&mut header).is_err() {
+            break;
+        }
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        if len > i32::MAX as u32 {
+            break;
+        }
+        let chunk_type = [header[4], header[5], header[6], header[7]];
+        if chunk_type == *b"IDAT" || chunk_type == *b"IEND" {
+            break;
+        }
+
+        let len_u64 = u64::from(len);
+        match &chunk_type {
+            b"eXIf" => {
+                max_chunk_len = max_chunk_len.max(len_u64);
+                exif_bytes = exif_bytes.max(len_u64);
+            }
+            b"tEXt" | b"zTXt" | b"iTXt" => {
+                max_chunk_len = max_chunk_len.max(len_u64);
+                text_bytes = text_bytes.saturating_add(len_u64.max(64));
+            }
+            b"iCCP" => {
+                max_chunk_len = max_chunk_len.max(len_u64);
+                iccp_compressed_bytes = iccp_compressed_bytes.max(len_u64);
+                has_iccp = true;
+            }
+            _ => {}
+        }
+
+        let pos = reader.stream_position()?;
+        let next = pos.saturating_add(len_u64).saturating_add(4);
+        if file_len > 0 && next > file_len {
+            break;
+        }
+        if reader.seek(io::SeekFrom::Start(next)).is_err() {
+            break;
+        }
+    }
+
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding PNG {}", path.display()))?;
+
+    let mut raw_buf_cap = PNG_CHUNK_BUFFER_INIT;
+    while raw_buf_cap < max_chunk_len {
+        raw_buf_cap = raw_buf_cap.saturating_mul(2);
+    }
+    let iccp_retained_upper = if has_iccp {
+        iccp_compressed_bytes
+            .saturating_mul(1032)
+            .min(MAX_PNG_ICCP_BYTES)
+    } else {
+        0
+    };
+    let retained_bytes = raw_buf_cap
+        .saturating_add(exif_bytes)
+        .saturating_add(text_bytes)
+        .saturating_add(iccp_retained_upper);
+    // `png` retains `raw_bytes` and clones `eXIf` into `info.exif_metadata`, and
+    // `PngDecoder::orientation()` clones `info.exif_metadata` a third time.
+    let orientation_peak = retained_bytes.saturating_add(exif_bytes);
+    let realloc_peak = if raw_buf_cap > PNG_CHUNK_BUFFER_INIT {
+        retained_bytes.saturating_add(raw_buf_cap / 2)
+    } else {
+        retained_bytes
+    };
+    let metadata_peak = orientation_peak.max(realloc_peak);
+    if metadata_peak > MAX_PNG_METADATA_BYTES {
+        bail!(
+            "image {} PNG metadata peak allocation {metadata_peak} bytes exceeds metadata limit of {MAX_PNG_METADATA_BYTES} bytes",
+            path.display()
+        );
+    }
+
+    let decoder_alloc_limit = raw_buf_cap
+        .saturating_add(text_bytes)
+        .saturating_add(iccp_retained_upper)
+        .saturating_add(PNG_SCANLINE_HEADROOM);
+    Ok(PngMetadataBudget {
+        retained_bytes,
+        decoder_alloc_limit,
+    })
+}
 
 struct BoundedFile {
     file: fs::File,
@@ -377,20 +505,33 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
-    let retained_input_bytes = if reader.format() == Some(ImageFormat::Jpeg) {
-        let mut buf_reader = reader.into_inner();
-        buf_reader
-            .get_mut()
-            .tighten_limit(path, MAX_BUFFERED_INPUT_BYTES, file_len)?;
-        reader = ImageReader::with_format(buf_reader, ImageFormat::Jpeg);
-        limits
-            .reserve(file_len)
-            .with_context(|| format!("reserving encoded input buffer for {}", path.display()))?;
-        file_len
-    } else {
-        0
+    let mut reader_limits = limits.clone();
+    let retained_input_bytes = match reader.format() {
+        Some(ImageFormat::Jpeg) => {
+            let mut buf_reader = reader.into_inner();
+            buf_reader
+                .get_mut()
+                .tighten_limit(path, MAX_BUFFERED_INPUT_BYTES, file_len)?;
+            reader = ImageReader::with_format(buf_reader, ImageFormat::Jpeg);
+            limits.reserve(file_len).with_context(|| {
+                format!("reserving encoded input buffer for {}", path.display())
+            })?;
+            reader_limits = limits.clone();
+            file_len
+        }
+        Some(ImageFormat::Png) => {
+            let mut buf_reader = reader.into_inner();
+            let png_budget = inspect_png_metadata(path, &mut buf_reader, file_len)?;
+            reader = ImageReader::with_format(buf_reader, ImageFormat::Png);
+            limits
+                .reserve(png_budget.retained_bytes)
+                .with_context(|| format!("reserving PNG metadata buffer for {}", path.display()))?;
+            reader_limits.max_alloc = Some(png_budget.decoder_alloc_limit);
+            png_budget.retained_bytes
+        }
+        _ => 0,
     };
-    reader.limits(limits.clone());
+    reader.limits(reader_limits);
     let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
@@ -1015,6 +1156,107 @@ mod tests {
         let read_err = bf.read_to_end(&mut sink).unwrap_err();
         assert_eq!(read_err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(sink.len(), 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn write_png_chunk(out: &mut impl Write, kind: [u8; 4], body: &[u8]) {
+        out.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        out.write_all(&kind).unwrap();
+        out.write_all(body).unwrap();
+        let mut crc_input = Vec::with_capacity(4 + body.len());
+        crc_input.extend_from_slice(&kind);
+        crc_input.extend_from_slice(body);
+        out.write_all(&png_crc32(&crc_input).to_be_bytes()).unwrap();
+    }
+
+    #[test]
+    fn open_image_oriented_bounds_png_metadata_and_preserves_orientation() {
+        let dir = std::env::temp_dir().join(format!("waraqa-png-meta-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid 24x32 grayscale PNG base with `image`, then splice in a 1 MiB eXIf
+        // chunk declaring EXIF orientation 6 (Rotate90 -> 32x24).
+        let base_png = dir.join("base.png");
+        image::GrayImage::from_pixel(24, 32, image::Luma([200]))
+            .save(&base_png)
+            .unwrap();
+        let base_bytes = fs::read(&base_png).unwrap();
+        // PNG signature (8) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25) = 33 bytes.
+        assert_eq!(&base_bytes[..8], &PNG_SIGNATURE);
+        assert_eq!(&base_bytes[12..16], b"IHDR");
+
+        let one_mib_exif = dir.join("orient-1mib.png");
+        {
+            let size = 1024 * 1024;
+            let mut exif = vec![0u8; size];
+            // Little-endian TIFF header with IFD0 containing Orientation = 6.
+            exif[..8].copy_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+            exif[8..10].copy_from_slice(&1u16.to_le_bytes());
+            exif[10..12].copy_from_slice(&0x0112u16.to_le_bytes());
+            exif[12..14].copy_from_slice(&3u16.to_le_bytes());
+            exif[14..18].copy_from_slice(&1u32.to_le_bytes());
+            exif[18..22].copy_from_slice(&6u32.to_le_bytes());
+            let mut f = fs::File::create(&one_mib_exif).unwrap();
+            f.write_all(&base_bytes[..33]).unwrap();
+            write_png_chunk(&mut f, *b"eXIf", &exif);
+            f.write_all(&base_bytes[33..]).unwrap();
+        }
+        let oriented = open_image_oriented(&one_mib_exif).unwrap();
+        assert_eq!((oriented.width(), oriented.height()), (32, 24));
+
+        // Sparse PNGs declaring 180 MiB and 224 MiB eXIf chunks must be rejected before decoding.
+        for mib in [180u64, 224u64] {
+            let huge_exif = dir.join(format!("orient-{mib}mib.png"));
+            let exif_len = (mib << 20) as u32;
+            {
+                let mut f = fs::File::create(&huge_exif).unwrap();
+                f.write_all(&base_bytes[..33]).unwrap();
+                f.write_all(&exif_len.to_be_bytes()).unwrap();
+                f.write_all(b"eXIf").unwrap();
+                f.seek(io::SeekFrom::Current(i64::from(exif_len) + 4))
+                    .unwrap();
+                f.write_all(&base_bytes[33..]).unwrap();
+            }
+            let err = open_image_oriented(&huge_exif).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("PNG metadata peak allocation"),
+                "{mib} MiB: {err:#}"
+            );
+        }
+
+        // A 15 MiB eXIf chunk fits the 64 MiB metadata peak (16 MiB raw + 2 * 15 MiB = 46 MiB)
+        // and reports 31 MiB retained so pixel decode budgets deduct it.
+        let moderate_exif = dir.join("orient-15mib.png");
+        let exif_15 = 15 * 1024 * 1024u32;
+        {
+            let mut f = fs::File::create(&moderate_exif).unwrap();
+            f.write_all(&base_bytes[..33]).unwrap();
+            f.write_all(&exif_15.to_be_bytes()).unwrap();
+            f.write_all(b"eXIf").unwrap();
+            f.seek(io::SeekFrom::Current(i64::from(exif_15) + 4))
+                .unwrap();
+            f.write_all(&base_bytes[33..]).unwrap();
+        }
+        let mut f = fs::File::open(&moderate_exif).unwrap();
+        let file_len = f.metadata().unwrap().len();
+        let budget = inspect_png_metadata(&moderate_exif, &mut f, file_len).unwrap();
+        assert_eq!(budget.retained_bytes, (16 + 15) * 1024 * 1024);
 
         let _ = fs::remove_dir_all(&dir);
     }
