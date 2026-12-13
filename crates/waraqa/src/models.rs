@@ -295,6 +295,16 @@ fn install_staged_file(staged: &Path, dest: &Path, expected: &ModelFile) -> Resu
 
 /// Verify a single model file against its expected byte count and SHA-256 digest.
 pub fn verify_file(path: &Path, expected: &ModelFile) -> Result<()> {
+    // Reject FIFOs, sockets, device nodes, and directories via stat(2) before calling
+    // File::open, which would otherwise block indefinitely on an unread named pipe.
+    let pre_meta = std::fs::metadata(path)
+        .map_err(|error| Error::Model(format!("cannot open {}: {error}", path.display())))?;
+    if !pre_meta.is_file() {
+        return Err(Error::Model(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     let mut file = File::open(path)
         .map_err(|error| Error::Model(format!("cannot open {}: {error}", path.display())))?;
     let meta = file.metadata()?;
@@ -547,5 +557,43 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("exceeded expected size"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_file_rejects_fifo_and_directory_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = ModelFile {
+            name: "sample.onnx",
+            url: "https://example.invalid/sample.onnx",
+            bytes: 5,
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        };
+
+        // Directory is rejected before open.
+        let dir_err = verify_file(dir.path(), &expected).unwrap_err().to_string();
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        // Named pipe (FIFO) and symlink to FIFO must return immediately without blocking open.
+        let fifo = dir.path().join("pipe.onnx");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_err = verify_file(&fifo, &expected).unwrap_err().to_string();
+        assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
+
+        let fifo_link = dir.path().join("link-to-pipe.onnx");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let link_err = verify_file(&fifo_link, &expected).unwrap_err().to_string();
+        assert!(link_err.contains("not a regular file"), "{link_err}");
+
+        // Symlink to a valid regular file still verifies cleanly.
+        let real = dir.path().join("real.onnx");
+        std::fs::write(&real, b"hello").unwrap();
+        let good_link = dir.path().join("good-link.onnx");
+        std::os::unix::fs::symlink(&real, &good_link).unwrap();
+        verify_file(&good_link, &expected).unwrap();
     }
 }
