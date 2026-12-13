@@ -41,13 +41,7 @@ pub(crate) fn environment(runtime_path: Option<&Path>) -> Result<Environment> {
         .lock()
         .map_err(|_| inference_error("runtime initialization lock poisoned"))?;
     if let Some((previous, env)) = loaded.as_ref() {
-        if previous != &requested {
-            return Err(inference_error(format!(
-                "ONNX Runtime is already initialized from {}; cannot switch to {} in the same process",
-                previous.display(),
-                requested.display()
-            )));
-        }
+        verify_loaded_identity(&requested, Some(previous))?;
         return Ok(env.clone());
     }
     if let Some(actual) = find_loaded_library(&library_name) {
@@ -361,6 +355,13 @@ mod tests {
         );
         assert_eq!(
             verify_loaded_identity(Path::new("libonnxruntime.so"), Some(&canon_a)).unwrap(),
+            canon_a
+        );
+        // Repeated default (relative soname) checks against the cached absolute identity also succeed.
+        let cached =
+            verify_loaded_identity(Path::new("libonnxruntime.so"), Some(&canon_a)).unwrap();
+        assert_eq!(
+            verify_loaded_identity(Path::new("libonnxruntime.so"), Some(&cached)).unwrap(),
             canon_a
         );
         // When platform cannot inspect mapped libraries, canonical requested path is returned.
