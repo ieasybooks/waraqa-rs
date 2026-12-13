@@ -336,15 +336,13 @@ fn inspect_png_metadata<R: Read + Seek>(
         .saturating_add(summary.palette_bytes)
         .saturating_add(summary.trns_bytes)
         .saturating_add(summary.exif_bytes);
-    // `PngDecoder::orientation()` clones `info.exif_metadata` while `raw_bytes` and
-    // `info.exif_metadata` are live.
-    let orientation_peak = retained_bytes.saturating_add(summary.exif_bytes);
-    let realloc_peak = if raw_buf_cap > PNG_CHUNK_BUFFER_INIT {
+    // `PngDecoderIgnoringIccp::orientation()` borrows `info.exif_metadata` without cloning,
+    // so peak metadata allocation occurs while `raw_bytes` doubles to `raw_buf_cap`.
+    let metadata_peak = if raw_buf_cap > PNG_CHUNK_BUFFER_INIT {
         retained_bytes.saturating_add(raw_buf_cap / 2)
     } else {
         retained_bytes
     };
-    let metadata_peak = orientation_peak.max(realloc_peak);
     if metadata_peak > MAX_PNG_METADATA_BYTES {
         bail!(
             "image {} PNG metadata peak allocation {metadata_peak} bytes exceeds metadata limit of {MAX_PNG_METADATA_BYTES} bytes",
@@ -2598,5 +2596,84 @@ mod tests {
             small_scratch,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn png_metadata_budget_does_not_charge_obsolete_exif_clone() {
+        fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + data.len());
+            out.extend_from_slice(&(u32::try_from(data.len()).unwrap()).to_be_bytes());
+            out.extend_from_slice(&kind);
+            out.extend_from_slice(data);
+            // CRC32 over kind + data
+            let mut crc = 0xffff_ffff_u32;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (0_u32.wrapping_sub(crc & 1)));
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+            out
+        }
+
+        // Encode a small 40x32 RGB8 PNG, then inject a 13 MiB eXIf (Rotate90) + 12 MiB tEXt chunk.
+        let mut base = Vec::new();
+        let src = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            40,
+            32,
+            image::Rgb([10, 20, 30]),
+        ));
+        src.write_to(&mut io::Cursor::new(&mut base), ImageFormat::Png)
+            .unwrap();
+        let idat_pos = base.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+
+        let exif_len = 13 * 1024 * 1024;
+        let mut exif = Vec::with_capacity(exif_len);
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42_u16.to_le_bytes());
+        exif.extend_from_slice(&8_u32.to_le_bytes());
+        exif.extend_from_slice(&2_u16.to_le_bytes());
+        // Tag 274 (Orientation) = 6 (Rotate90)
+        exif.extend_from_slice(&274_u16.to_le_bytes());
+        exif.extend_from_slice(&3_u16.to_le_bytes());
+        exif.extend_from_slice(&1_u32.to_le_bytes());
+        exif.extend_from_slice(&6_u32.to_le_bytes());
+        // Tag 34665 (ExifIFDPointer) -> offset 38
+        exif.extend_from_slice(&34665_u16.to_le_bytes());
+        exif.extend_from_slice(&4_u16.to_le_bytes());
+        exif.extend_from_slice(&1_u32.to_le_bytes());
+        exif.extend_from_slice(&38_u32.to_le_bytes());
+        exif.extend_from_slice(&0_u32.to_le_bytes());
+        exif.extend_from_slice(&1_u16.to_le_bytes());
+        exif.extend_from_slice(&37500_u16.to_le_bytes());
+        exif.extend_from_slice(&7_u16.to_le_bytes());
+        exif.extend_from_slice(&(u32::try_from(exif_len - 56).unwrap()).to_le_bytes());
+        exif.extend_from_slice(&56_u32.to_le_bytes());
+        exif.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(exif.len(), 56);
+        exif.resize(exif_len, b'A');
+
+        let text_len = 12 * 1024 * 1024;
+        let mut text = b"Description\0".to_vec();
+        text.resize(text_len, b'x');
+
+        let mut png_bytes = Vec::with_capacity(base.len() + exif_len + text_len + 64);
+        png_bytes.extend_from_slice(&base[..idat_pos]);
+        png_bytes.extend_from_slice(&png_chunk(*b"eXIf", &exif));
+        png_bytes.extend_from_slice(&png_chunk(*b"tEXt", &text));
+        png_bytes.extend_from_slice(&base[idat_pos..]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "waraqa-exif-peak-{}-{:x}",
+            std::process::id(),
+            png_bytes.len()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("exif-text.png");
+        fs::write(&path, &png_bytes).unwrap();
+        let img = open_image_oriented(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((img.width(), img.height()), (32, 40));
     }
 }
