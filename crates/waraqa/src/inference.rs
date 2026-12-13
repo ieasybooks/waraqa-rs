@@ -22,8 +22,13 @@ use crate::runtime;
 use crate::text_lines::LineDetector;
 
 const DEFAULT_LINE_HEIGHT: usize = 64;
-const WIDTH_STRIDE: usize = 4;
-const DEFAULT_MAX_WIDTH: usize = 512 * WIDTH_STRIDE;
+const MAX_LINE_HEIGHT: usize = 1_024;
+const DEFAULT_WIDTH_STRIDE: usize = 4;
+const MAX_WIDTH_STRIDE: usize = 64;
+const DEFAULT_MAX_WIDTH: usize = 512 * DEFAULT_WIDTH_STRIDE;
+const MAX_READER_WIDTH: usize = 16_384;
+/// Maximum padded f32 elements allowed for a single reader line (`padded_width * line_height`).
+const MAX_SINGLE_LINE_ELEMENTS: usize = 4 * 1024 * 1024;
 /// Maximum lines fed into one ONNX reader batch (bounds CNN/attention activation memory).
 const MAX_BATCH_LINES: usize = 16;
 /// Maximum padded f32 elements (`batch * padded_width * line_height`) per reader batch (~2 MiB input).
@@ -143,6 +148,7 @@ pub struct Waraqa {
     alphabet: Vec<String>,
     line_height: usize,
     max_width: usize,
+    width_stride: usize,
     version: String,
     auto_orient: bool,
 }
@@ -210,12 +216,11 @@ impl Waraqa {
         let version = meta
             .custom("version")
             .unwrap_or_else(|| model.as_str().to_owned());
-        let line_height = parse_meta_usize(meta.custom("line_height"), "line_height", 1)
-            .transpose()?
-            .unwrap_or(DEFAULT_LINE_HEIGHT);
-        let max_width = parse_meta_usize(meta.custom("max_width"), "max_width", MIN_LINE_WIDTH)
-            .transpose()?
-            .unwrap_or(DEFAULT_MAX_WIDTH);
+        let (line_height, max_width, width_stride) = parse_reader_dimensions(
+            meta.custom("line_height"),
+            meta.custom("max_width"),
+            meta.custom("width_stride"),
+        )?;
         drop(meta);
 
         let lines = if options.load_line_detector {
@@ -234,6 +239,7 @@ impl Waraqa {
             alphabet,
             line_height,
             max_width,
+            width_stride,
             version,
             auto_orient: options.auto_orient,
         })
@@ -519,7 +525,7 @@ impl Waraqa {
         }
 
         let widths: Vec<usize> = inputs.iter().map(|(w, _)| *w).collect();
-        for batch in plan_batches(&widths, self.line_height) {
+        for batch in plan_batches(&widths, self.line_height, self.width_stride) {
             self.run_batch(&batch, inputs, &mut results)?;
         }
         Ok(results)
@@ -532,26 +538,8 @@ impl Waraqa {
         results: &mut [Recognition],
     ) -> Result<()> {
         let bsz = batch.len();
-        let max_w = batch
-            .iter()
-            .map(|&i| inputs[i].0)
-            .max()
-            .unwrap_or(MIN_LINE_WIDTH);
-        let width = round_up(max_w + PAD_RIGHT, WIDTH_STRIDE);
         let h = self.line_height;
-        let mut x_buf = vec![0.0_f32; bsz * h * width];
-        let mut widths = Vec::with_capacity(bsz);
-
-        for (row, &idx) in batch.iter().enumerate() {
-            let (w, ref ink) = inputs[idx];
-            widths.push(w as i64);
-            let row_offset = row * h * width;
-            for y in 0..h {
-                let dst = row_offset + y * width;
-                let src = y * w;
-                x_buf[dst..dst + w].copy_from_slice(&ink[src..src + w]);
-            }
-        }
+        let (width, x_buf, widths) = pack_batch_tensor(batch, inputs, h, self.width_stride)?;
 
         let img_tensor = Tensor::from_array(([bsz, 1, h, width], x_buf))
             .map_err(|e| Error::Inference(e.to_string()))?;
@@ -622,18 +610,128 @@ impl Waraqa {
     }
 }
 
-fn parse_meta_usize(raw: Option<String>, key: &str, min: usize) -> Option<Result<usize>> {
+fn parse_meta_usize(
+    raw: Option<String>,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Option<Result<usize>> {
     raw.map(|value| {
         let parsed = value
             .parse::<usize>()
             .map_err(|_| Error::Model(format!("invalid '{key}' metadata: {value:?}")))?;
-        if parsed < min {
+        if parsed < min || parsed > max {
             return Err(Error::Model(format!(
-                "metadata '{key}' must be at least {min}, got {parsed}"
+                "metadata '{key}' must be between {min} and {max}, got {parsed}"
             )));
         }
         Ok(parsed)
     })
+}
+
+fn parse_reader_dimensions(
+    line_height_raw: Option<String>,
+    max_width_raw: Option<String>,
+    width_stride_raw: Option<String>,
+) -> Result<(usize, usize, usize)> {
+    let line_height = parse_meta_usize(line_height_raw, "line_height", 1, MAX_LINE_HEIGHT)
+        .transpose()?
+        .unwrap_or(DEFAULT_LINE_HEIGHT);
+    let max_width = parse_meta_usize(max_width_raw, "max_width", MIN_LINE_WIDTH, MAX_READER_WIDTH)
+        .transpose()?
+        .unwrap_or(DEFAULT_MAX_WIDTH);
+    let width_stride = parse_meta_usize(width_stride_raw, "width_stride", 1, MAX_WIDTH_STRIDE)
+        .transpose()?
+        .unwrap_or(DEFAULT_WIDTH_STRIDE);
+
+    u32::try_from(line_height)
+        .map_err(|_| Error::Model(format!("metadata 'line_height' exceeds u32: {line_height}")))?;
+    u32::try_from(max_width)
+        .map_err(|_| Error::Model(format!("metadata 'max_width' exceeds u32: {max_width}")))?;
+
+    let single_line_elements = padded_batch_elements(1, max_width, line_height, width_stride)
+        .ok_or_else(|| {
+            Error::Model(format!(
+                "reader metadata dimensions overflow ({line_height}x{max_width}, stride {width_stride})"
+            ))
+        })?;
+    if single_line_elements > MAX_SINGLE_LINE_ELEMENTS {
+        return Err(Error::Model(format!(
+            "reader metadata single-line tensor size {single_line_elements} ({line_height}x{max_width}) exceeds maximum {MAX_SINGLE_LINE_ELEMENTS}"
+        )));
+    }
+    Ok((line_height, max_width, width_stride))
+}
+
+fn pack_batch_tensor(
+    batch: &[usize],
+    inputs: &[(usize, Vec<f32>)],
+    line_height: usize,
+    width_stride: usize,
+) -> Result<(usize, Vec<f32>, Vec<i64>)> {
+    if batch.is_empty() || line_height == 0 || width_stride == 0 {
+        return Err(Error::Inference(
+            "invalid empty batch or zero reader dimensions".into(),
+        ));
+    }
+    let max_w = batch
+        .iter()
+        .map(|&idx| {
+            inputs
+                .get(idx)
+                .map(|(w, _)| *w)
+                .ok_or_else(|| Error::Inference(format!("batch index {idx} out of bounds")))
+        })
+        .collect::<Result<Vec<usize>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(MIN_LINE_WIDTH);
+    let width = max_w
+        .checked_add(PAD_RIGHT)
+        .and_then(|w| w.checked_next_multiple_of(width_stride))
+        .ok_or_else(|| {
+            Error::Inference(format!("padded batch width overflow for max_w={max_w}"))
+        })?;
+    let row_stride = line_height.checked_mul(width).ok_or_else(|| {
+        Error::Inference(format!("batch row stride overflow ({line_height}x{width})"))
+    })?;
+    let total = batch.len().checked_mul(row_stride).ok_or_else(|| {
+        Error::Inference(format!(
+            "batch tensor allocation overflow ({}x{line_height}x{width})",
+            batch.len()
+        ))
+    })?;
+    let max_total = MAX_BATCH_ELEMENTS.max(MAX_SINGLE_LINE_ELEMENTS);
+    if total > max_total {
+        return Err(Error::Inference(format!(
+            "batch tensor element count {total} exceeds limit {max_total}"
+        )));
+    }
+
+    let mut x_buf = vec![0.0_f32; total];
+    let mut widths = Vec::with_capacity(batch.len());
+    for (row, &idx) in batch.iter().enumerate() {
+        let (w, ref ink) = inputs[idx];
+        let expected_len = line_height.checked_mul(w).ok_or_else(|| {
+            Error::Inference(format!("line buffer size overflow ({line_height}x{w})"))
+        })?;
+        if w > width || ink.len() != expected_len {
+            return Err(Error::Inference(format!(
+                "preprocessed line length {} does not match {line_height}x{w} (padded width {width})",
+                ink.len()
+            )));
+        }
+        let w_i64 = i64::try_from(w)
+            .map_err(|_| Error::Inference(format!("line width {w} exceeds i64")))?;
+        widths.push(w_i64);
+        let row_offset = row * row_stride;
+        for y in 0..line_height {
+            let dst = row_offset + y * width;
+            let src = y * w;
+            x_buf[dst..dst + w].copy_from_slice(&ink[src..src + w]);
+        }
+    }
+    Ok((width, x_buf, widths))
 }
 
 fn ctc_decode(
@@ -671,16 +769,24 @@ fn ctc_decode(
     (out, confs)
 }
 
-fn padded_batch_elements(batch_len: usize, max_width: usize, line_height: usize) -> Option<usize> {
+fn padded_batch_elements(
+    batch_len: usize,
+    max_width: usize,
+    line_height: usize,
+    width_stride: usize,
+) -> Option<usize> {
+    if width_stride == 0 {
+        return None;
+    }
     let padded_width = max_width
         .checked_add(PAD_RIGHT)?
-        .checked_next_multiple_of(WIDTH_STRIDE)?;
+        .checked_next_multiple_of(width_stride)?;
     batch_len
         .checked_mul(padded_width)?
         .checked_mul(line_height)
 }
 
-fn plan_batches(widths: &[usize], line_height: usize) -> Vec<Vec<usize>> {
+fn plan_batches(widths: &[usize], line_height: usize, width_stride: usize) -> Vec<Vec<usize>> {
     if widths.is_empty() {
         return Vec::new();
     }
@@ -694,7 +800,7 @@ fn plan_batches(widths: &[usize], line_height: usize) -> Vec<Vec<usize>> {
         while end < order.len() && (end - start) < MAX_BATCH_LINES {
             let next_len = end - start + 1;
             let next_max_w = widths[order[end]];
-            if padded_batch_elements(next_len, next_max_w, line_height)
+            if padded_batch_elements(next_len, next_max_w, line_height, width_stride)
                 .is_some_and(|elements| elements <= MAX_BATCH_ELEMENTS)
             {
                 end += 1;
@@ -706,10 +812,6 @@ fn plan_batches(widths: &[usize], line_height: usize) -> Vec<Vec<usize>> {
         start = end;
     }
     batches
-}
-
-const fn round_up(n: usize, multiple: usize) -> usize {
-    n.div_ceil(multiple) * multiple
 }
 
 #[cfg(test)]
@@ -793,7 +895,7 @@ mod tests {
     fn plan_batches_bounds_line_count_and_padded_tensor_elements() {
         // 8_192 narrow lines (width = 8) must never collapse into one giant batch.
         let narrow = vec![MIN_LINE_WIDTH; 8_192];
-        let narrow_batches = plan_batches(&narrow, DEFAULT_LINE_HEIGHT);
+        let narrow_batches = plan_batches(&narrow, DEFAULT_LINE_HEIGHT, DEFAULT_WIDTH_STRIDE);
         assert_eq!(narrow_batches.len(), 8_192 / MAX_BATCH_LINES);
         for batch in &narrow_batches {
             assert!(batch.len() <= MAX_BATCH_LINES);
@@ -801,12 +903,18 @@ mod tests {
 
         // 32 wide lines (width = 2048) must split so padded elements stay <= MAX_BATCH_ELEMENTS.
         let wide = vec![DEFAULT_MAX_WIDTH; 32];
-        let wide_batches = plan_batches(&wide, DEFAULT_LINE_HEIGHT);
+        let wide_batches = plan_batches(&wide, DEFAULT_LINE_HEIGHT, DEFAULT_WIDTH_STRIDE);
         assert!(wide_batches.len() >= 8);
         for batch in &wide_batches {
             assert!(batch.len() <= MAX_BATCH_LINES);
             let max_w = batch.iter().map(|&i| wide[i]).max().unwrap();
-            let elems = padded_batch_elements(batch.len(), max_w, DEFAULT_LINE_HEIGHT).unwrap();
+            let elems = padded_batch_elements(
+                batch.len(),
+                max_w,
+                DEFAULT_LINE_HEIGHT,
+                DEFAULT_WIDTH_STRIDE,
+            )
+            .unwrap();
             assert!(
                 elems <= MAX_BATCH_ELEMENTS,
                 "batch of {} lines ({elems} elems) exceeded {MAX_BATCH_ELEMENTS}",
@@ -815,19 +923,85 @@ mod tests {
         }
 
         // Larger line_height shrinks batch sizes proportionally to keep tensor memory bounded.
-        let tall_batches = plan_batches(&vec![512; 32], 256);
+        let tall_batches = plan_batches(&vec![512; 32], 256, DEFAULT_WIDTH_STRIDE);
         for batch in &tall_batches {
-            let elems = padded_batch_elements(batch.len(), 512, 256).unwrap();
+            let elems = padded_batch_elements(batch.len(), 512, 256, DEFAULT_WIDTH_STRIDE).unwrap();
             assert!(elems <= MAX_BATCH_ELEMENTS);
         }
 
         // Mixed widths preserve every input index exactly once.
         let mixed: Vec<usize> = (0..50).map(|i| 16 + (i * 41) % 2000).collect();
-        let mut seen: Vec<usize> = plan_batches(&mixed, DEFAULT_LINE_HEIGHT)
+        let mut seen: Vec<usize> = plan_batches(&mixed, DEFAULT_LINE_HEIGHT, DEFAULT_WIDTH_STRIDE)
             .into_iter()
             .flatten()
             .collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parse_reader_dimensions_rejects_malformed_and_oversized_metadata() {
+        assert_eq!(
+            parse_reader_dimensions(None, None, None).unwrap(),
+            (DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH, DEFAULT_WIDTH_STRIDE)
+        );
+        assert_eq!(
+            parse_reader_dimensions(Some("64".into()), Some("2048".into()), Some("8".into()),)
+                .unwrap(),
+            (64, 2048, 8)
+        );
+        for (lh, mw, ws) in [
+            (Some("0"), None, None),
+            (Some("not-a-num"), None, None),
+            (Some("999999999999999999999"), None, None),
+            (Some("2048"), None, None),
+            (None, Some("4"), None),
+            (None, Some("100000"), None),
+            (None, None, Some("0")),
+            (None, None, Some("128")),
+            // Combined product exceeds MAX_SINGLE_LINE_ELEMENTS (1024 * 16384 = 16M > 4M).
+            (Some("1024"), Some("16384"), None),
+        ] {
+            assert!(
+                matches!(
+                    parse_reader_dimensions(
+                        lh.map(str::to_owned),
+                        mw.map(str::to_owned),
+                        ws.map(str::to_owned),
+                    ),
+                    Err(Error::Model(_))
+                ),
+                "expected Error::Model for ({lh:?}, {mw:?}, {ws:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_batch_tensor_rejects_overflow_and_mismatched_line_buffers() {
+        let valid_inputs = vec![(8_usize, vec![0.5_f32; 8 * 4])];
+        let (padded_w, buf, widths) = pack_batch_tensor(&[0], &valid_inputs, 4, 4).unwrap();
+        assert_eq!(padded_w, 24);
+        assert_eq!(buf.len(), 4 * 24);
+        assert_eq!(widths, vec![8]);
+
+        // Mismatched ink buffer length returns Error::Inference instead of panicking.
+        let short_inputs = vec![(16_usize, vec![0.0_f32; 10])];
+        assert!(matches!(
+            pack_batch_tensor(&[0], &short_inputs, 4, 4),
+            Err(Error::Inference(_))
+        ));
+
+        // Width arithmetic overflow returns Error::Inference cleanly.
+        let huge_width = vec![(usize::MAX, Vec::new())];
+        assert!(matches!(
+            pack_batch_tensor(&[0], &huge_width, 64, 4),
+            Err(Error::Inference(_))
+        ));
+
+        // Out-of-bounds batch index returns Error::Inference cleanly.
+        assert!(matches!(
+            pack_batch_tensor(&[5], &valid_inputs, 4, 4),
+            Err(Error::Inference(_))
+        ));
     }
 }
