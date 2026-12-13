@@ -755,7 +755,8 @@ impl WebpBitstream {
     }
 }
 
-const VP8L_DECODER_OVERHEAD: u64 = 16 * 1024;
+/// Fixed overhead of the CLI's 8 KiB `BufReader` plus `image-webp`'s `LosslessDecoder` state.
+const VP8L_DECODER_OVERHEAD: u64 = 12 * 1024;
 /// Fixed overhead of the CLI's 8 KiB `BufReader` plus `image-webp`'s chunk index and decoder state.
 const WEBP_READER_OVERHEAD: u64 = 10 * 1024;
 const VP8L_CODE_LENGTH_CODES: usize = 19;
@@ -1071,9 +1072,11 @@ impl Vp8lHuffmanTree {
     }
 }
 
-/// Computes exact `image-webp` primary + secondary lookup-table capacity bytes for `code_lengths`
-/// without allocating or storing the tables.
-fn vp8l_huffman_tree_heap_bytes(code_lengths: &[u16]) -> Option<u64> {
+/// Computes exact `image-webp` `(retained_table_bytes, temp_build_bytes)` for `code_lengths`
+/// without allocating or storing the tables. During `HuffmanTree::build_implicit`, `code_lengths`
+/// (`2 * alpha`) and (for multi-symbol trees) `sorted_symbols` (`2 * alpha`) stay live alongside
+/// the newly built lookup tables.
+fn vp8l_huffman_tree_heap_bytes(code_lengths: &[u16]) -> Option<(u64, u64)> {
     let mut num_symbols = 0_usize;
     let mut histogram = [0_usize; VP8L_MAX_CODE_LEN + 1];
     for &length in code_lengths {
@@ -1089,8 +1092,9 @@ fn vp8l_huffman_tree_heap_bytes(code_lengths: &[u16]) -> Option<u64> {
     if num_symbols == 0 {
         return None;
     }
+    let lengths_bytes = (code_lengths.len() * 2) as u64;
     if num_symbols == 1 {
-        return Some(0);
+        return Some((0, lengths_bytes));
     }
 
     let mut max_length = VP8L_MAX_CODE_LEN;
@@ -1150,7 +1154,10 @@ fn vp8l_huffman_tree_heap_bytes(code_lengths: &[u16]) -> Option<u64> {
         }
     }
 
-    Some(((primary_len + secondary_cap) * 2) as u64)
+    Some((
+        ((primary_len + secondary_cap) * 2) as u64,
+        lengths_bytes * 2,
+    ))
 }
 
 fn vp8l_read_code_lengths<R: Read>(
@@ -1217,7 +1224,7 @@ fn vp8l_read_huffman_tree<R: Read>(
     bits: &mut Vp8lBitReader<'_, R>,
     alphabet_size: u16,
     scratch_lengths: &mut Vec<u16>,
-) -> Option<Vp8lHuffmanTree> {
+) -> Option<(Vp8lHuffmanTree, u64)> {
     if bits.read_u32(1)? == 1 {
         let num_symbols = bits.read_u32(1)? + 1;
         let is_first_8bits = bits.read_u32(1)? as u8;
@@ -1226,16 +1233,23 @@ fn vp8l_read_huffman_tree<R: Read>(
             return None;
         }
         if num_symbols == 1 {
-            return Some(Vp8lHuffmanTree::Single(zero_symbol));
+            return Some((Vp8lHuffmanTree::Single(zero_symbol), 0));
         }
         let one_symbol = bits.read_u32(8)? as u16;
         if one_symbol >= alphabet_size {
             return None;
         }
-        Some(Vp8lHuffmanTree::build_two(zero_symbol, one_symbol))
+        Some((Vp8lHuffmanTree::build_two(zero_symbol, one_symbol), 0))
     } else {
         vp8l_read_code_lengths(bits, alphabet_size, scratch_lengths)?;
-        Vp8lHuffmanTree::build_implicit(scratch_lengths)
+        let tree = Vp8lHuffmanTree::build_implicit(scratch_lengths)?;
+        let lengths_bytes = (scratch_lengths.len() * 2) as u64;
+        let temp_build = if tree.is_single() {
+            lengths_bytes
+        } else {
+            lengths_bytes * 2
+        };
+        Some((tree, temp_build))
     }
 }
 
@@ -1243,7 +1257,7 @@ fn vp8l_measure_huffman_tree<R: Read>(
     bits: &mut Vp8lBitReader<'_, R>,
     alphabet_size: u16,
     scratch_lengths: &mut Vec<u16>,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     if bits.read_u32(1)? == 1 {
         let num_symbols = bits.read_u32(1)? + 1;
         let is_first_8bits = bits.read_u32(1)? as u8;
@@ -1252,13 +1266,13 @@ fn vp8l_measure_huffman_tree<R: Read>(
             return None;
         }
         if num_symbols == 1 {
-            return Some(0);
+            return Some((0, 0));
         }
         let one_symbol = bits.read_u32(8)? as u16;
         if one_symbol >= alphabet_size {
             return None;
         }
-        Some(4)
+        Some((4, 0))
     } else {
         vp8l_read_code_lengths(bits, alphabet_size, scratch_lengths)?;
         vp8l_huffman_tree_heap_bytes(scratch_lengths)
@@ -1311,6 +1325,7 @@ fn vp8l_read_sub_group<R: Read>(
     scratch_lengths: &mut Vec<u16>,
 ) -> Option<(Vec<Vp8lHuffmanTree>, u64)> {
     let mut heap = 4_u64 * VP8L_HUFFMAN_GROUP_BYTES;
+    let mut peak = heap;
     let mut trees = Vec::with_capacity(5);
     for (j, &base_alpha) in VP8L_ALPHABET_SIZES.iter().enumerate() {
         let alpha = if j == 0 && cc_bits > 0 {
@@ -1318,11 +1333,12 @@ fn vp8l_read_sub_group<R: Read>(
         } else {
             base_alpha
         };
-        let tree = vp8l_read_huffman_tree(bits, alpha, scratch_lengths)?;
+        let (tree, temp_build) = vp8l_read_huffman_tree(bits, alpha, scratch_lengths)?;
         heap = heap.saturating_add(tree.heap_bytes());
+        peak = peak.max(heap.saturating_add(temp_build));
         trees.push(tree);
     }
-    Some((trees, heap))
+    Some((trees, peak))
 }
 
 /// Decodes a non-ARGB VP8L sub-image (`Predictor`, `Color`, `ColorIndexing`, or meta-Huffman
@@ -1559,19 +1575,27 @@ fn vp8l_measure_main_huffman<R: Read>(
     let mut vec_cap = 0_u64;
     let mut huff_tables_bytes = 0_u64;
     for group_idx in 0..u64::from(num_huff_groups) {
+        let cur_vec_bytes = vec_cap.saturating_mul(VP8L_HUFFMAN_GROUP_BYTES);
         for (j, &base_alpha) in VP8L_ALPHABET_SIZES.iter().enumerate() {
             let alpha = if j == 0 && cc_bits > 0 {
                 base_alpha + (1_u16 << cc_bits)
             } else {
                 base_alpha
             };
-            let Some(tree_bytes) = vp8l_measure_huffman_tree(bits, alpha, scratch_lengths) else {
+            let Some((tree_bytes, temp_build)) =
+                vp8l_measure_huffman_tree(bits, alpha, scratch_lengths)
+            else {
                 let live = retained_base
-                    .saturating_add(vec_cap.saturating_mul(VP8L_HUFFMAN_GROUP_BYTES))
+                    .saturating_add(cur_vec_bytes)
                     .saturating_add(huff_tables_bytes);
                 return decode_peak.max(live);
             };
             huff_tables_bytes = huff_tables_bytes.saturating_add(tree_bytes);
+            let build_live = retained_base
+                .saturating_add(cur_vec_bytes)
+                .saturating_add(huff_tables_bytes)
+                .saturating_add(temp_build);
+            decode_peak = decode_peak.max(build_live);
         }
         if group_idx == vec_cap {
             let old_cap = vec_cap;
@@ -3765,7 +3789,7 @@ mod tests {
             still_8000.len() as u64,
         )
         .unwrap();
-        assert_eq!(still_scratch, 256_000_000 + 16 * 1024);
+        assert_eq!(still_scratch, 256_000_000 + VP8L_DECODER_OVERHEAD);
         validate_decode_budget(
             Path::new("still-8000.webp"),
             8_000,
@@ -4281,9 +4305,103 @@ mod tests {
         }
         long_lengths[15] = 15; // 1/2 + 1/4 + ... + 1/32768 + 1/32768 = 1.0
         let built = Vp8lHuffmanTree::build_implicit(&long_lengths).unwrap();
-        let measured = vp8l_huffman_tree_heap_bytes(&long_lengths).unwrap();
+        let (measured, temp_build) = vp8l_huffman_tree_heap_bytes(&long_lengths).unwrap();
         assert_eq!(measured, built.heap_bytes());
+        assert_eq!(temp_build, (long_lengths.len() * 4) as u64);
         assert!(measured > (1 << VP8L_MAX_TABLE_BITS) * 2);
+    }
+
+    #[test]
+    fn inspect_webp_decode_scratch_accounts_for_huffman_build_scratch_with_11bit_color_cache() {
+        // An 11-bit color cache expands the green alphabet to 280 + 2048 = 2328 symbols, so
+        // `build_implicit` holds `code_lengths` (4,656 B) + `sorted_symbols` (4,656 B) = 9,312 B
+        // temporarily alongside the newly built lookup tables and the 8 KiB `BufReader`.
+        let build_cc_vp8l = |cc_bits: u8, groups: u32| -> Vec<u8> {
+            let mut bw = TestBitWriter::new();
+            bw.push(0, 1); // no transforms
+            if cc_bits > 0 {
+                bw.push(1, 1);
+                bw.push(u32::from(cc_bits), 4);
+            } else {
+                bw.push(0, 1);
+            }
+            bw.push(1, 1); // use_meta = 1
+            bw.push(2, 3); // hbits = 4 (16x16 blocks -> 256 blocks for 256x256)
+            let max_code = (groups - 1) as u16;
+            bw.push_constant_subimage((max_code >> 8) as u8, (max_code & 0xff) as u8);
+            for _ in 0..groups {
+                bw.push_flat_8bit_tree(); // GREEN (implicit, alpha = 280 + 2^cc_bits)
+                bw.push_single_tree(0);
+                bw.push_single_tree(0);
+                bw.push_single_tree(255);
+                bw.push_single_tree(0);
+            }
+            let dims = (256_u32 - 1) | ((256_u32 - 1) << 14); // RGB (alpha_used = 0)
+            let mut payload = vec![0x2f];
+            payload.extend_from_slice(&dims.to_le_bytes());
+            payload.extend_from_slice(&bw.finish());
+            let mut chunks = Vec::new();
+            push_riff_chunk(&mut chunks, *b"VP8L", &payload);
+            wrap_webp(&chunks)
+        };
+
+        let no_cc = build_cc_vp8l(0, 4);
+        let cc11 = build_cc_vp8l(11, 4);
+        let s_no_cc = inspect_webp_decode_scratch(
+            Path::new("green-0-0004.webp"),
+            &mut io::Cursor::new(&no_cc),
+            no_cc.len() as u64,
+        )
+        .unwrap();
+        let s_cc11 = inspect_webp_decode_scratch(
+            Path::new("green-11-0004.webp"),
+            &mut io::Cursor::new(&cc11),
+            cc11.len() as u64,
+        )
+        .unwrap();
+        // Color cache (8,192 B) plus the extra 2,048-symbol `code_lengths + sorted_symbols`
+        // construction vectors (8,192 B) must both be reflected in the peak.
+        assert!(
+            s_cc11 >= s_no_cc + 16_384,
+            "s_no_cc={s_no_cc} s_cc11={s_cc11}"
+        );
+
+        // Predictor-only 7200x7100 control (no color cache) must stay within 512 MiB.
+        let mut pred_bw = TestBitWriter::new();
+        pred_bw.push(1, 1);
+        pred_bw.push(0, 2); // Predictor
+        pred_bw.push(5, 3); // size_bits = 7 (128x128 blocks)
+        pred_bw.push_constant_subimage(0, 0);
+        pred_bw.push(0, 1); // end of transforms
+        pred_bw.push(0, 1); // no color cache
+        pred_bw.push(0, 1); // 1 Huffman group
+        pred_bw.push_flat_8bit_tree();
+        for sym in [0_u16, 0, 255, 0] {
+            pred_bw.push_single_tree(sym);
+        }
+        let dims_pred = (7_200_u32 - 1) | ((7_100_u32 - 1) << 14);
+        let mut pred_payload = vec![0x2f];
+        pred_payload.extend_from_slice(&dims_pred.to_le_bytes());
+        pred_payload.extend_from_slice(&pred_bw.finish());
+        let mut pred_chunks = Vec::new();
+        push_riff_chunk(&mut pred_chunks, *b"VP8L", &pred_payload);
+        let pred_webp = wrap_webp(&pred_chunks);
+        let s_pred = inspect_webp_decode_scratch(
+            Path::new("predictor-128.webp"),
+            &mut io::Cursor::new(&pred_webp),
+            pred_webp.len() as u64,
+        )
+        .unwrap();
+        validate_decode_budget(
+            Path::new("predictor-128.webp"),
+            7_200,
+            7_100,
+            7_200 * 7_100 * 3,
+            Orientation::NoTransforms,
+            0,
+            s_pred,
+        )
+        .unwrap();
     }
 
     #[test]
