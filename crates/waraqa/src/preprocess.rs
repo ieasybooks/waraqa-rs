@@ -64,11 +64,10 @@ fn u16_to_u8(sample: u16) -> u8 {
 
 #[inline]
 fn f32_to_u8(sample: f32) -> u8 {
-    if sample.is_nan() {
-        0
-    } else {
-        (sample.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-    }
+    // Match `image::color::FromPrimitive<f32> for u8`: NaN and >= 1.0 map to 1.0, < 0.0 maps to
+    // 0.0, and values scale to `[0, 255]` with `.round()`.
+    let clamped = if sample < 1.0 { sample.max(0.0) } else { 1.0 };
+    (clamped * 255.0).round() as u8
 }
 
 #[inline]
@@ -1774,6 +1773,36 @@ mod tests {
         assert_eq!(
             to_gray(&trans_float).as_raw(),
             to_gray(&DynamicImage::ImageRgba8(trans_float.to_rgba8())).as_raw()
+        );
+    }
+
+    #[test]
+    fn float_channel_edge_cases_match_image() {
+        use image::{ImageBuffer, Rgb, Rgba};
+
+        let values = [
+            f32::NAN,
+            (0.5_f32 / 255.0).next_down(),
+            0.5 / 255.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            1.0,
+        ];
+        let width = u32::try_from(values.len()).unwrap();
+        let rgb = DynamicImage::ImageRgb32F(ImageBuffer::from_fn(width, 1, |x, _| {
+            Rgb([values[x as usize]; 3])
+        }));
+        let rgba = DynamicImage::ImageRgba32F(ImageBuffer::from_fn(width, 1, |x, _| {
+            Rgba([0.0, 0.0, 0.0, values[x as usize]])
+        }));
+        assert_eq!(
+            to_gray(&rgb).into_raw(),
+            to_gray(&DynamicImage::ImageRgb8(rgb.to_rgb8())).into_raw()
+        );
+        assert_eq!(
+            to_gray(&rgba).into_raw(),
+            to_gray(&DynamicImage::ImageRgba8(rgba.to_rgba8())).into_raw()
         );
     }
 }
