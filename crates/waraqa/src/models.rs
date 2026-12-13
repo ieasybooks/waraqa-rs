@@ -281,37 +281,41 @@ fn install_staged_file(staged: &Path, dest: &Path, expected: &ModelFile) -> Resu
     match fs::hard_link(staged, dest) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => verify_file(dest, expected),
-        Err(error) if error.kind() == ErrorKind::Unsupported => {
-            copy_no_clobber(staged, dest, expected)
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::Unsupported | ErrorKind::CrossesDevices
+            ) =>
+        {
+            publish_via_temp_noclobber(staged, dest, expected)
         }
         Err(error) => Err(error.into()),
     }
 }
 
 #[cfg(feature = "download")]
-fn copy_no_clobber(staged: &Path, dest: &Path, expected: &ModelFile) -> Result<()> {
-    use std::fs::{self, OpenOptions};
+fn publish_via_temp_noclobber(staged: &Path, dest: &Path, expected: &ModelFile) -> Result<()> {
     use std::io::ErrorKind;
 
-    let mut out = match OpenOptions::new().write(true).create_new(true).open(dest) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            return verify_file(dest, expected);
-        }
-        Err(error) => return Err(error.into()),
-    };
-
-    let copy_result = File::open(staged).map_err(Error::from).and_then(|mut src| {
-        check_stream(&mut src, &mut out, expected, expected.name)?;
-        out.flush()?;
-        Ok(())
-    });
-
-    drop(out);
-    if copy_result.is_err() {
-        let _ = fs::remove_file(dest);
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::Model("invalid destination cache path".into()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".install-")
+        .tempfile_in(parent)?;
+    {
+        let mut src = File::open(staged)?;
+        check_stream(&mut src, tmp.as_file_mut(), expected, expected.name)?;
+        tmp.as_file_mut().flush()?;
     }
-    copy_result
+    match tmp.persist_noclobber(dest) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+            drop(err.file);
+            verify_file(dest, expected)
+        }
+        Err(err) => Err(err.error.into()),
+    }
 }
 
 /// Verify a single model file against its expected byte count and SHA-256 digest.
@@ -639,7 +643,9 @@ mod tests {
 
     #[cfg(feature = "download")]
     #[test]
-    fn copy_no_clobber_creates_missing_and_never_overwrites_existing_file() {
+    fn publish_via_temp_noclobber_is_atomic_and_never_exposes_partial_or_clobbers() {
+        use std::sync::{Arc, Barrier};
+
         let dir = tempfile::tempdir().unwrap();
         let expected = ModelFile {
             name: "sample.onnx",
@@ -649,29 +655,56 @@ mod tests {
         };
         let staged = dir.path().join("staged.onnx");
         std::fs::write(&staged, b"hello").unwrap();
-
-        // 1. Missing destination is created atomically via O_CREAT|O_EXCL and verified.
-        let dest = dir.path().join("dest.onnx");
-        copy_no_clobber(&staged, &dest, &expected).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
-
-        // 2. Existing valid destination is preserved without clobbering (even if staged differs).
         let bogus_staged = dir.path().join("bogus.onnx");
         std::fs::write(&bogus_staged, b"xxxxx").unwrap();
-        copy_no_clobber(&bogus_staged, &dest, &expected).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
 
-        // 3. Existing corrupt destination fails verification and is never overwritten.
+        // 1. Concurrent publishers race on a fresh destination; none may fail or expose partial data.
+        let race_dest = Arc::new(dir.path().join("race.onnx"));
+        let staged_arc = Arc::new(staged.clone());
+        let barrier = Arc::new(Barrier::new(9));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&staged_arc);
+            let d = Arc::clone(&race_dest);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                publish_via_temp_noclobber(&s, &d, &expected).unwrap();
+            }));
+        }
+        let obs_dest = Arc::clone(&race_dest);
+        let obs_barrier = Arc::clone(&barrier);
+        let observer = std::thread::spawn(move || {
+            obs_barrier.wait();
+            for _ in 0..500 {
+                if let Ok(bytes) = std::fs::read(&*obs_dest) {
+                    assert_eq!(bytes, b"hello", "observed incomplete destination file");
+                }
+            }
+        });
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        observer.join().unwrap();
+        assert_eq!(std::fs::read(&*race_dest).unwrap(), b"hello");
+
+        // 2. Existing corrupt destination fails verification and is never overwritten.
         let corrupt_dest = dir.path().join("corrupt.onnx");
         std::fs::write(&corrupt_dest, b"bad-data").unwrap();
-        let err = copy_no_clobber(&staged, &corrupt_dest, &expected).unwrap_err();
+        let err = publish_via_temp_noclobber(&staged, &corrupt_dest, &expected).unwrap_err();
         assert!(matches!(err, Error::Model(_)), "{err:?}");
         assert_eq!(std::fs::read(&corrupt_dest).unwrap(), b"bad-data");
 
-        // 4. Failed copy from corrupt staged file cleans up the newly created destination.
+        // 3. Corrupt staged file fails before publish and leaves no destination or temp files.
         let failed_dest = dir.path().join("failed.onnx");
-        let err = copy_no_clobber(&bogus_staged, &failed_dest, &expected).unwrap_err();
+        let err = publish_via_temp_noclobber(&bogus_staged, &failed_dest, &expected).unwrap_err();
         assert!(matches!(err, Error::Model(_)), "{err:?}");
         assert!(!failed_dest.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".install-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }
