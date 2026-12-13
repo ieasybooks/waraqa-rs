@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
-use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, metadata::Orientation};
 use waraqa::{InferenceOptions, LineCrop, Model, Waraqa, models};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,13 +184,54 @@ fn parse_args<I: IntoIterator<Item = OsString>>(iter: I) -> anyhow::Result<Actio
     }))
 }
 
+const MAX_DECODE_SIDE: u32 = 65_536;
+const MAX_DECODE_PIXELS: u64 = 64_000_000;
+const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn validate_decode_budget(
+    path: &Path,
+    width: u32,
+    height: u32,
+    total_bytes: u64,
+) -> anyhow::Result<()> {
+    if width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE {
+        bail!(
+            "image {} dimensions {width}x{height} exceed maximum supported side length {MAX_DECODE_SIDE}",
+            path.display()
+        );
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_DECODE_PIXELS {
+        bail!(
+            "image {} pixel count {pixels} ({width}x{height}) exceeds maximum {MAX_DECODE_PIXELS}",
+            path.display()
+        );
+    }
+    if total_bytes > MAX_DECODE_BYTES {
+        bail!(
+            "image {} decoded buffer size {total_bytes} bytes ({width}x{height}) exceeds memory limit of {MAX_DECODE_BYTES} bytes",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
-    let mut decoder = ImageReader::open(path)
+    let mut reader = ImageReader::open(path)
         .with_context(|| format!("opening image {}", path.display()))?
         .with_guessed_format()
-        .with_context(|| format!("detecting format of image {}", path.display()))?
+        .with_context(|| format!("detecting format of image {}", path.display()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
+    let (width, height) = decoder.dimensions();
+    let total_bytes = decoder.total_bytes();
+    validate_decode_budget(path, width, height, total_bytes)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("reading pixels of {}", path.display()))?;
@@ -549,5 +590,63 @@ mod tests {
             exit_for_result(Err(other_err), &mut failing_stderr),
             ExitCode::FAILURE
         );
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn minimal_png_header(width: u32, height: u32, color_type: u8) -> Vec<u8> {
+        let mut out = Vec::from([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        out.extend_from_slice(&13_u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        // Minimal IDAT chunk so `into_decoder()` parses IHDR and reaches `validate_decode_budget`.
+        let idat = b"IDAT\x78\x01\x01\x00\x00\xff\xff\x00\x00\x00\x01";
+        out.extend_from_slice(&((idat.len() - 4) as u32).to_be_bytes());
+        out.extend_from_slice(idat);
+        out.extend_from_slice(&crc32(idat).to_be_bytes());
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn open_image_oriented_rejects_oversized_png_before_pixel_allocation() {
+        // 16,384 x 16,384 RGB PNG (768 MiB decoded) must fail cleanly without allocating pixels.
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("waraqa-oversized-{pid}.png"));
+        std::fs::write(&path, minimal_png_header(16_384, 16_384, 2)).unwrap();
+        let res = open_image_oriented(&path);
+        let _ = std::fs::remove_file(&path);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("exceeds maximum") || err.contains("memory limit"),
+            "unexpected error: {err}"
+        );
+
+        // Byte budget also rejects 16-bit RGBA images whose pixel count is below 64M but > 512 MiB.
+        assert!(
+            validate_decode_budget(Path::new("big.png"), 8_000, 8_000, 600 * 1024 * 1024).is_err()
+        );
+        assert!(validate_decode_budget(Path::new("wide.png"), 70_000, 1, 70_000).is_err());
+        validate_decode_budget(Path::new("normal.png"), 4_000, 3_000, 36_000_000).unwrap();
     }
 }
