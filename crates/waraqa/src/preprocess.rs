@@ -833,9 +833,26 @@ impl PreparedLine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_split(self, detected_boxes: Option<&[Box2D]>) -> Vec<GrayImage> {
+        let mut crops = Vec::new();
+        let _ = self.for_each_split_crop(detected_boxes, |crop| {
+            crops.push(crop);
+            Ok(())
+        });
+        crops
+    }
+
+    pub(crate) fn for_each_split_crop<F>(
+        self,
+        detected_boxes: Option<&[Box2D]>,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(GrayImage) -> Result<()>,
+    {
         match self {
-            Self::Passthrough(read) => vec![read],
+            Self::Passthrough(read) => visit(read),
             Self::Masked {
                 read,
                 width,
@@ -854,9 +871,9 @@ impl PreparedLine {
                     }
                 }
                 if bands.is_empty() {
-                    return vec![read];
+                    return visit(read);
                 }
-                crop_bands(read, &ink, &soft, height, &bands)
+                for_each_band_crop(read, &ink, &soft, height, &bands, visit)
             }
         }
     }
@@ -870,6 +887,25 @@ fn crop_bands(
     bands: &[(usize, usize)],
 ) -> Vec<GrayImage> {
     let mut crops = Vec::with_capacity(bands.len());
+    let _ = for_each_band_crop(read, ink, soft, height, bands, |crop| {
+        crops.push(crop);
+        Ok(())
+    });
+    crops
+}
+
+fn for_each_band_crop<F>(
+    read: GrayImage,
+    ink: &[bool],
+    soft: &[bool],
+    height: usize,
+    bands: &[(usize, usize)],
+    mut visit: F,
+) -> Result<()>
+where
+    F: FnMut(GrayImage) -> Result<()>,
+{
+    let mut emitted = false;
     for (i, &(top, bottom)) in bands.iter().enumerate() {
         let up = if i > 0 {
             usize::midpoint(bands[i - 1].1, top)
@@ -890,10 +926,14 @@ fn crop_bands(
             i == 0,
             i + 1 == bands.len(),
         ) {
-            crops.push(crop);
+            emitted = true;
+            visit(crop)?;
         }
     }
-    if crops.is_empty() { vec![read] } else { crops }
+    if !emitted {
+        visit(read)?;
+    }
+    Ok(())
 }
 
 fn crop_band(

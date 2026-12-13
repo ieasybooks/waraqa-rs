@@ -267,87 +267,77 @@ impl Waraqa {
         images: &[DynamicImage],
         crop: LineCrop,
     ) -> Result<Vec<Recognition>> {
-        let mut out = Vec::with_capacity(images.len());
-        let mut pending_groups: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut pending_inputs: Vec<(usize, Vec<f32>)> = Vec::new();
-        let mut pending_elements = 0_usize;
+        let mut accumulators = vec![LineAccumulator::default(); images.len()];
+        let mut staging = LineChunkStaging::default();
 
-        for image in images {
+        for (image_idx, image) in images.iter().enumerate() {
             validate_image_dimensions(image.width(), image.height())?;
-            let start = pending_inputs.len();
             if image.width() == 0 || image.height() == 0 {
-                pending_groups.push(start..start);
-            } else {
-                let gray = to_gray(image);
-                let crops = match crop {
-                    LineCrop::None => vec![normalize_contrast(&gray)],
-                    LineCrop::Single => prepare_line_crops(&gray).finish_single(),
-                    LineCrop::AutoSplit => {
-                        let prepared = prepare_line_crops(&gray);
-                        let detected = match (self.lines.as_mut(), prepared.detection_image()) {
-                            (Some(detector), Some(img)) => Some(detector.detect(img)?),
-                            _ => None,
-                        };
-                        prepared.finish_split(detected.as_deref())
+                continue;
+            }
+            let gray = to_gray(image);
+            match crop {
+                LineCrop::None => self.stage_line_crop(
+                    image_idx,
+                    &normalize_contrast(&gray),
+                    &mut staging,
+                    &mut accumulators,
+                )?,
+                LineCrop::Single => {
+                    for c in prepare_line_crops(&gray).finish_single() {
+                        self.stage_line_crop(image_idx, &c, &mut staging, &mut accumulators)?;
                     }
-                };
-                for c in &crops {
-                    let scaled = scale_to_height(c, self.line_height, self.max_width);
-                    pending_elements = pending_elements.saturating_add(scaled.1.len());
-                    pending_inputs.push(scaled);
                 }
-                pending_groups.push(start..pending_inputs.len());
-            }
-
-            if pending_inputs.len() >= MAX_STAGED_LINES || pending_elements >= MAX_STAGED_ELEMENTS {
-                self.flush_line_chunk(&mut pending_inputs, &mut pending_groups, &mut out)?;
-                pending_elements = 0;
+                LineCrop::AutoSplit => {
+                    let prepared = prepare_line_crops(&gray);
+                    let detected = match (self.lines.as_mut(), prepared.detection_image()) {
+                        (Some(detector), Some(img)) => Some(detector.detect(img)?),
+                        _ => None,
+                    };
+                    prepared.for_each_split_crop(detected.as_deref(), |c| {
+                        self.stage_line_crop(image_idx, &c, &mut staging, &mut accumulators)
+                    })?;
+                }
             }
         }
 
-        if !pending_groups.is_empty() {
-            self.flush_line_chunk(&mut pending_inputs, &mut pending_groups, &mut out)?;
+        if !staging.inputs.is_empty() {
+            self.flush_line_chunk(&mut staging, &mut accumulators)?;
         }
-        Ok(out)
+        Ok(accumulators
+            .into_iter()
+            .map(LineAccumulator::finish)
+            .collect())
+    }
+
+    fn stage_line_crop(
+        &mut self,
+        image_idx: usize,
+        crop_img: &GrayImage,
+        staging: &mut LineChunkStaging,
+        accumulators: &mut [LineAccumulator],
+    ) -> Result<()> {
+        let scaled = scale_to_height(crop_img, self.line_height, self.max_width);
+        staging.elements = staging.elements.saturating_add(scaled.1.len());
+        staging.inputs.push(scaled);
+        staging.owners.push(image_idx);
+        if staging.inputs.len() >= MAX_STAGED_LINES || staging.elements >= MAX_STAGED_ELEMENTS {
+            self.flush_line_chunk(staging, accumulators)?;
+        }
+        Ok(())
     }
 
     fn flush_line_chunk(
         &mut self,
-        pending_inputs: &mut Vec<(usize, Vec<f32>)>,
-        pending_groups: &mut Vec<std::ops::Range<usize>>,
-        out: &mut Vec<Recognition>,
+        staging: &mut LineChunkStaging,
+        accumulators: &mut [LineAccumulator],
     ) -> Result<()> {
-        let decoded = self.recognize_preprocessed(pending_inputs)?;
-        for g in pending_groups.drain(..) {
-            if g.len() == 1 {
-                out.push(decoded[g.start].clone());
-                continue;
-            }
-            let parts: Vec<&Recognition> =
-                decoded[g].iter().filter(|r| !r.text.is_empty()).collect();
-            if parts.is_empty() {
-                out.push(Recognition::default());
-            } else {
-                let text = parts
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let visual = parts
-                    .iter()
-                    .map(|r| r.visual.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let confidence =
-                    parts.iter().map(|r| r.confidence).sum::<f32>() / parts.len() as f32;
-                out.push(Recognition {
-                    text,
-                    visual,
-                    confidence,
-                });
-            }
+        let decoded = self.recognize_preprocessed(&staging.inputs)?;
+        for (owner, rec) in staging.owners.drain(..).zip(decoded) {
+            accumulators[owner].push(rec);
         }
-        pending_inputs.clear();
+        staging.inputs.clear();
+        staging.elements = 0;
         Ok(())
     }
 
@@ -607,6 +597,58 @@ impl Waraqa {
             };
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct LineChunkStaging {
+    inputs: Vec<(usize, Vec<f32>)>,
+    owners: Vec<usize>,
+    elements: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LineAccumulator {
+    total_crops: usize,
+    first: Option<Recognition>,
+    non_empty_count: usize,
+    text: String,
+    visual: String,
+    confidence_sum: f32,
+}
+
+impl LineAccumulator {
+    fn push(&mut self, rec: Recognition) {
+        self.total_crops += 1;
+        if !rec.text.is_empty() {
+            if self.non_empty_count > 0 {
+                self.text.push('\n');
+                self.visual.push('\n');
+            }
+            self.text.push_str(&rec.text);
+            self.visual.push_str(&rec.visual);
+            self.confidence_sum += rec.confidence;
+            self.non_empty_count += 1;
+        }
+        if self.total_crops == 1 {
+            self.first = Some(rec);
+        } else {
+            self.first = None;
+        }
+    }
+
+    fn finish(self) -> Recognition {
+        if self.total_crops == 1 {
+            return self.first.unwrap_or_default();
+        }
+        if self.non_empty_count == 0 {
+            return Recognition::default();
+        }
+        Recognition {
+            text: self.text,
+            visual: self.visual,
+            confidence: self.confidence_sum / self.non_empty_count as f32,
+        }
     }
 }
 
@@ -1003,5 +1045,95 @@ mod tests {
             pack_batch_tensor(&[5], &valid_inputs, 4, 4),
             Err(Error::Inference(_))
         ));
+    }
+
+    #[test]
+    fn line_accumulator_preserves_single_and_multiline_semantics() {
+        // Zero crops -> default empty recognition.
+        assert_eq!(LineAccumulator::default().finish(), Recognition::default());
+
+        // Single crop returns verbatim.
+        let mut single = LineAccumulator::default();
+        let rec = Recognition {
+            text: "مرحبا".into(),
+            visual: "ابحرم".into(),
+            confidence: 0.9,
+        };
+        single.push(rec.clone());
+        assert_eq!(single.finish(), rec);
+
+        // Multiple crops across chunk boundaries skip empty crops and average non-empty confidences.
+        let mut multi = LineAccumulator::default();
+        multi.push(Recognition {
+            text: "السطر الأول".into(),
+            visual: "v1".into(),
+            confidence: 0.8,
+        });
+        multi.push(Recognition::default());
+        multi.push(Recognition {
+            text: "السطر الثاني".into(),
+            visual: "v2".into(),
+            confidence: 1.0,
+        });
+        let merged = multi.finish();
+        assert_eq!(merged.text, "السطر الأول\nالسطر الثاني");
+        assert_eq!(merged.visual, "v1\nv2");
+        assert!((merged.confidence - 0.9).abs() < 1e-6);
+
+        // All-empty multi-crop input collapses to default recognition.
+        let mut all_empty = LineAccumulator::default();
+        all_empty.push(Recognition::default());
+        all_empty.push(Recognition::default());
+        assert_eq!(all_empty.finish(), Recognition::default());
+    }
+
+    #[test]
+    fn streaming_autosplit_flushes_inside_single_image_crop_loop() {
+        // Synthetic 32x900 image with 300 1px horizontal stripes separated by 2 white rows
+        // (far exceeding MAX_STAGED_LINES = 64 so flushes must occur inside the per-crop loop).
+        let mut img = GrayImage::from_pixel(32, 900, image::Luma([255]));
+        for band in 0..300_u32 {
+            let y = band * 3 + 1;
+            for x in 2..30 {
+                img.put_pixel(x, y, image::Luma([0]));
+            }
+        }
+        let mut staging = LineChunkStaging::default();
+        let mut total_crops = 0_usize;
+        let mut flush_count = 0_usize;
+        let mut peak_staged_lines = 0_usize;
+        let mut peak_staged_elements = 0_usize;
+
+        prepare_line_crops(&img)
+            .for_each_split_crop(None, |crop| {
+                let scaled = scale_to_height(&crop, DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH);
+                staging.elements = staging.elements.saturating_add(scaled.1.len());
+                staging.inputs.push(scaled);
+                staging.owners.push(0);
+                total_crops += 1;
+                peak_staged_lines = peak_staged_lines.max(staging.inputs.len());
+                peak_staged_elements = peak_staged_elements.max(staging.elements);
+                if staging.inputs.len() >= MAX_STAGED_LINES
+                    || staging.elements >= MAX_STAGED_ELEMENTS
+                {
+                    flush_count += 1;
+                    staging.inputs.clear();
+                    staging.owners.clear();
+                    staging.elements = 0;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(total_crops, 300);
+        assert!(
+            flush_count >= 4,
+            "expected incremental flushes, got {flush_count}"
+        );
+        assert!(peak_staged_lines <= MAX_STAGED_LINES);
+        assert!(
+            peak_staged_elements <= MAX_STAGED_ELEMENTS + DEFAULT_MAX_WIDTH * DEFAULT_LINE_HEIGHT,
+            "peak staged elements {peak_staged_elements} exceeded bounded staging cap"
+        );
     }
 }
