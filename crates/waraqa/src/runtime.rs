@@ -44,9 +44,6 @@ pub(crate) fn environment(runtime_path: Option<&Path>) -> Result<Environment> {
         verify_loaded_identity(&requested, Some(previous))?;
         return Ok(env.clone());
     }
-    if let Some(actual) = find_loaded_library(&library_name) {
-        verify_loaded_identity(&requested, Some(&actual))?;
-    }
     let builder = ort::init_from(&requested).map_err(inference_error)?;
     let mapped = find_loaded_ort_library().or_else(|| find_loaded_library(&library_name));
     let identity = verify_loaded_identity(&requested, mapped.as_deref())?;
@@ -214,9 +211,6 @@ fn resolve_runtime_path(requested: Option<PathBuf>, library_name: &str) -> Resul
     {
         return Ok(found);
     }
-    if let Some(loaded) = find_loaded_library(library_name) {
-        return Ok(loaded);
-    }
     Ok(library_name.into())
 }
 
@@ -362,6 +356,20 @@ mod tests {
         assert_eq!(
             find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_0000_0100),
             None
+        );
+
+        // Even when an unrelated standard-named libonnxruntime.so is mapped earlier, address
+        // lookup still identifies the active host-ort.so library accurately.
+        let other_std = dir.path().join("libonnxruntime.so.1.32.0");
+        std::fs::write(&other_std, b"elf").unwrap();
+        let mut dual_maps = Vec::new();
+        dual_maps.extend_from_slice(b"7f0000050000-7f0000090000 r-xp 00000000 08:01 12340 ");
+        dual_maps.extend_from_slice(other_std.as_os_str().as_bytes());
+        dual_maps.push(b'\n');
+        dual_maps.extend_from_slice(&maps);
+        assert_eq!(
+            find_mapping_for_addr_in_proc_maps(&dual_maps, 0x7f00_0010_0040),
+            Some(custom_lib.canonicalize().unwrap())
         );
     }
 
