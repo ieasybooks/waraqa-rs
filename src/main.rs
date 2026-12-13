@@ -1233,24 +1233,12 @@ fn decode_oriented_image(
     Ok(img)
 }
 
-fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
-    let (bounded, file_len) = BoundedFile::open(path, MAX_DECODE_BYTES)?;
-    let mut reader = ImageReader::new(io::BufReader::new(bounded));
-    if let Ok(ext_format) = ImageFormat::from_path(path) {
-        reader.set_format(ext_format);
-    }
-    let mut reader = reader
-        .with_guessed_format()
-        .with_context(|| format!("detecting format of image {}", path.display()))?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    if reader.format() == Some(ImageFormat::Png) {
-        let buf_reader = reader.into_inner();
-        let (decoder, png_budget) = open_png_decoder(path, buf_reader, file_len, &mut limits)?;
-        return decode_oriented_image(path, decoder, &mut limits, png_budget.retained_bytes, 0);
-    }
+fn open_non_png_oriented(
+    path: &Path,
+    mut reader: ImageReader<io::BufReader<BoundedFile>>,
+    file_len: u64,
+    mut limits: Limits,
+) -> anyhow::Result<DynamicImage> {
     let mut reader_limits = limits.clone();
     let (retained_input_bytes, decoder_scratch_bytes) = match reader.format() {
         Some(ImageFormat::Jpeg) => {
@@ -1285,6 +1273,186 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
         retained_input_bytes,
         decoder_scratch_bytes,
     )
+}
+
+#[cfg(test)]
+fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
+    let (bounded, file_len) = BoundedFile::open(path, MAX_DECODE_BYTES)?;
+    let mut reader = ImageReader::new(io::BufReader::new(bounded));
+    if let Ok(ext_format) = ImageFormat::from_path(path) {
+        reader.set_format(ext_format);
+    }
+    let reader = reader
+        .with_guessed_format()
+        .with_context(|| format!("detecting format of image {}", path.display()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    if reader.format() == Some(ImageFormat::Png) {
+        let buf_reader = reader.into_inner();
+        let (decoder, png_budget) = open_png_decoder(path, buf_reader, file_len, &mut limits)?;
+        return decode_oriented_image(path, decoder, &mut limits, png_budget.retained_bytes, 0);
+    }
+    open_non_png_oriented(path, reader, file_len, limits)
+}
+
+fn png_row_to_gray(
+    color_type: image::ColorType,
+    width: u32,
+    raw_be: &[u8],
+    out_pixels: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    match color_type {
+        image::ColorType::L8 => {
+            out_pixels.extend_from_slice(raw_be);
+        }
+        image::ColorType::La8 => {
+            let buf =
+                image::ImageBuffer::<image::LumaA<u8>, _>::from_raw(width, 1, raw_be.to_vec())
+                    .context("invalid LA8 PNG row length")?;
+            out_pixels.extend_from_slice(
+                &waraqa::into_grayscale(DynamicImage::ImageLumaA8(buf)).into_raw(),
+            );
+        }
+        image::ColorType::Rgb8 => {
+            let buf = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(width, 1, raw_be.to_vec())
+                .context("invalid RGB8 PNG row length")?;
+            out_pixels.extend_from_slice(
+                &waraqa::into_grayscale(DynamicImage::ImageRgb8(buf)).into_raw(),
+            );
+        }
+        image::ColorType::Rgba8 => {
+            let buf = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, 1, raw_be.to_vec())
+                .context("invalid RGBA8 PNG row length")?;
+            out_pixels.extend_from_slice(
+                &waraqa::into_grayscale(DynamicImage::ImageRgba8(buf)).into_raw(),
+            );
+        }
+        image::ColorType::L16
+        | image::ColorType::La16
+        | image::ColorType::Rgb16
+        | image::ColorType::Rgba16 => {
+            let samples: Vec<u16> = raw_be
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_be_bytes(pair))
+                .collect();
+            let row_img = match color_type {
+                image::ColorType::L16 => DynamicImage::ImageLuma16(
+                    image::ImageBuffer::<image::Luma<u16>, _>::from_raw(width, 1, samples)
+                        .context("invalid L16 PNG row length")?,
+                ),
+                image::ColorType::La16 => DynamicImage::ImageLumaA16(
+                    image::ImageBuffer::<image::LumaA<u16>, _>::from_raw(width, 1, samples)
+                        .context("invalid LA16 PNG row length")?,
+                ),
+                image::ColorType::Rgb16 => DynamicImage::ImageRgb16(
+                    image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(width, 1, samples)
+                        .context("invalid RGB16 PNG row length")?,
+                ),
+                image::ColorType::Rgba16 => DynamicImage::ImageRgba16(
+                    image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(width, 1, samples)
+                        .context("invalid RGBA16 PNG row length")?,
+                ),
+                _ => unreachable!(),
+            };
+            out_pixels.extend_from_slice(&waraqa::into_grayscale(row_img).into_raw());
+        }
+        other => bail!("unsupported expanded PNG color type {other:?}"),
+    }
+    Ok(())
+}
+
+fn decode_png_rows_to_gray<R: io::BufRead + io::Seek>(
+    path: &Path,
+    mut decoder: PngDecoderIgnoringIccp<R>,
+    orientation: Orientation,
+) -> anyhow::Result<image::GrayImage> {
+    let (width, height) = decoder.dimensions();
+    let color_type = decoder.color_type();
+    let pixel_count = usize::try_from(u64::from(width).saturating_mul(u64::from(height)))
+        .with_context(|| format!("grayscale buffer size overflow for {}", path.display()))?;
+    let line_len = decoder
+        .reader
+        .output_line_size(width)
+        .ok_or_else(|| anyhow::anyhow!("PNG scanline length overflow for {}", path.display()))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(pixel_count)
+        .with_context(|| format!("allocating grayscale buffer for {}", path.display()))?;
+    let mut row_buf = Vec::new();
+    row_buf
+        .try_reserve_exact(line_len)
+        .with_context(|| format!("allocating PNG row buffer for {}", path.display()))?;
+    row_buf.resize(line_len, 0);
+
+    let mut rows_read = 0_u32;
+    while decoder
+        .reader
+        .read_row(&mut row_buf)
+        .map_err(png_error_to_image)
+        .with_context(|| format!("reading pixels of {}", path.display()))?
+        .is_some()
+    {
+        if rows_read >= height {
+            bail!("unexpected extra PNG rows in {}", path.display());
+        }
+        png_row_to_gray(color_type, width, &row_buf, &mut pixels)?;
+        rows_read += 1;
+    }
+    if rows_read != height || pixels.len() != pixel_count {
+        bail!(
+            "incomplete PNG image {}: read {rows_read}/{height} rows",
+            path.display()
+        );
+    }
+    drop(row_buf);
+    drop(decoder);
+    let mut gray = DynamicImage::ImageLuma8(
+        image::GrayImage::from_raw(width, height, pixels)
+            .with_context(|| format!("building grayscale image for {}", path.display()))?,
+    );
+    gray.apply_orientation(orientation);
+    Ok(gray.into_luma8())
+}
+
+fn open_image_grayscale(path: &Path) -> anyhow::Result<image::GrayImage> {
+    let (bounded, file_len) = BoundedFile::open(path, MAX_DECODE_BYTES)?;
+    let mut reader = ImageReader::new(io::BufReader::new(bounded));
+    if let Ok(ext_format) = ImageFormat::from_path(path) {
+        reader.set_format(ext_format);
+    }
+    let reader = reader
+        .with_guessed_format()
+        .with_context(|| format!("detecting format of image {}", path.display()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    if reader.format() == Some(ImageFormat::Png) {
+        let buf_reader = reader.into_inner();
+        let (mut decoder, png_budget) = open_png_decoder(path, buf_reader, file_len, &mut limits)?;
+        let orientation = reserve_decoder_limits(
+            path,
+            &mut decoder,
+            &mut limits,
+            png_budget.retained_bytes,
+            0,
+        )?;
+        let info = decoder.reader.info();
+        if !info.interlaced && info.animation_control().is_none() {
+            return decode_png_rows_to_gray(path, decoder, orientation);
+        }
+        let mut img = DynamicImage::from_decoder(decoder)
+            .with_context(|| format!("reading pixels of {}", path.display()))?;
+        img.apply_orientation(orientation);
+        return Ok(waraqa::into_grayscale(img));
+    }
+    Ok(waraqa::into_grayscale(open_non_png_oriented(
+        path, reader, file_len, limits,
+    )?))
 }
 
 fn is_broken_pipe(err: &anyhow::Error) -> bool {
@@ -1354,8 +1522,9 @@ fn run(out: &mut impl Write) -> anyhow::Result<()> {
 
     let multi = args.inputs.len() > 1;
     for path in &args.inputs {
-        // Release large decoded color/16-bit buffers immediately after grayscale conversion.
-        let img = DynamicImage::ImageLuma8(waraqa::into_grayscale(open_image_oriented(path)?));
+        // Stream non-interlaced static PNG rows directly to grayscale (and drop other color
+        // buffers immediately after conversion) so multi-page high-depth batches stay bounded.
+        let img = DynamicImage::ImageLuma8(open_image_grayscale(path)?);
         match args.mode {
             Mode::Line => {
                 let rec = ocr
@@ -2829,5 +2998,197 @@ mod tests {
         let img = open_image_oriented(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!((img.width(), img.height()), (32, 40));
+    }
+
+    #[test]
+    fn open_image_grayscale_matches_full_decode_across_all_png_color_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "waraqa-png-rows-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let cases: Vec<(&str, DynamicImage)> = vec![
+            (
+                "l8.png",
+                DynamicImage::ImageLuma8(image::GrayImage::from_fn(17, 9, |x, y| {
+                    image::Luma([((x * 13 + y * 29) & 0xff) as u8])
+                })),
+            ),
+            (
+                "l16.png",
+                DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(17, 9, |x, y| {
+                    image::Luma([((x * 3_571 + y * 7_919) & 0xffff) as u16])
+                })),
+            ),
+            (
+                "la8.png",
+                DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(17, 9, |x, y| {
+                    image::LumaA([
+                        ((x * 17 + y * 31) & 0xff) as u8,
+                        ((x * 41 + y * 11) & 0xff) as u8,
+                    ])
+                })),
+            ),
+            (
+                "la16.png",
+                DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(17, 9, |x, y| {
+                    image::LumaA([
+                        ((x * 2_053 + y * 4_099) & 0xffff) as u16,
+                        ((x * 6_133 + y * 1_021) & 0xffff) as u16,
+                    ])
+                })),
+            ),
+            (
+                "rgb8.png",
+                DynamicImage::ImageRgb8(image::RgbImage::from_fn(17, 9, |x, y| {
+                    image::Rgb([
+                        ((x * 13 + y * 7) & 0xff) as u8,
+                        ((x * 23 + y * 19) & 0xff) as u8,
+                        ((x * 37 + y * 43) & 0xff) as u8,
+                    ])
+                })),
+            ),
+            (
+                "rgb16.png",
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(17, 9, |x, y| {
+                    image::Rgb([
+                        ((x * 3_001 + y * 1_237) & 0xffff) as u16,
+                        ((x * 4_567 + y * 2_341) & 0xffff) as u16,
+                        ((x * 5_689 + y * 3_457) & 0xffff) as u16,
+                    ])
+                })),
+            ),
+            (
+                "rgba8.png",
+                DynamicImage::ImageRgba8(image::RgbaImage::from_fn(17, 9, |x, y| {
+                    image::Rgba([
+                        ((x * 13 + y * 7) & 0xff) as u8,
+                        ((x * 23 + y * 19) & 0xff) as u8,
+                        ((x * 37 + y * 43) & 0xff) as u8,
+                        ((x * 53 + y * 29) & 0xff) as u8,
+                    ])
+                })),
+            ),
+            (
+                "rgba16.png",
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(17, 9, |x, y| {
+                    image::Rgba([
+                        ((x * 3_001 + y * 1_237) & 0xffff) as u16,
+                        ((x * 4_567 + y * 2_341) & 0xffff) as u16,
+                        ((x * 5_689 + y * 3_457) & 0xffff) as u16,
+                        ((x * 7_001 + y * 5_003) & 0xffff) as u16,
+                    ])
+                })),
+            ),
+        ];
+
+        for (name, img) in cases {
+            let path = dir.join(name);
+            img.save_with_format(&path, ImageFormat::Png).unwrap();
+            let streamed = open_image_grayscale(&path).unwrap();
+            let expected = waraqa::into_grayscale(open_image_oriented(&path).unwrap());
+            assert_eq!(streamed.dimensions(), expected.dimensions(), "{name}");
+            assert_eq!(streamed.as_raw(), expected.as_raw(), "{name}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_image_grayscale_handles_indexed_subbyte_exif_and_truncated_png() {
+        let dir = std::env::temp_dir().join(format!(
+            "waraqa-png-edges-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Indexed PNG with PLTE + tRNS.
+        let mut palette = Vec::with_capacity(256 * 3);
+        for i in 0..=255u8 {
+            palette.extend_from_slice(&[i, 255 - i, i / 2]);
+        }
+        let trns: Vec<u8> = (0..=255u8).collect();
+        let indexed_path = dir.join("indexed-trns.png");
+        fs::write(
+            &indexed_path,
+            build_indexed_png(19, 11, &palette, Some(&trns), 73),
+        )
+        .unwrap();
+        let streamed_idx = open_image_grayscale(&indexed_path).unwrap();
+        let expected_idx = waraqa::into_grayscale(open_image_oriented(&indexed_path).unwrap());
+        assert_eq!(streamed_idx.dimensions(), expected_idx.dimensions());
+        assert_eq!(streamed_idx.as_raw(), expected_idx.as_raw());
+
+        // 1-bit grayscale PNG expanded via `Transformations::EXPAND`.
+        let subbyte_path = dir.join("l1.png");
+        {
+            let mut buf = Vec::new();
+            let mut enc = png::Encoder::new(&mut buf, 13, 7);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::One);
+            let mut writer = enc.write_header().unwrap();
+            let rows: Vec<u8> = (0..7u8)
+                .flat_map(|y| [0b1010_0101 ^ y, 0b1101_0000])
+                .collect();
+            writer.write_image_data(&rows).unwrap();
+            drop(writer);
+            fs::write(&subbyte_path, &buf).unwrap();
+        }
+        let streamed_l1 = open_image_grayscale(&subbyte_path).unwrap();
+        let expected_l1 = waraqa::into_grayscale(open_image_oriented(&subbyte_path).unwrap());
+        assert_eq!(streamed_l1.dimensions(), expected_l1.dimensions());
+        assert_eq!(streamed_l1.as_raw(), expected_l1.as_raw());
+
+        // EXIF Rotate90 RGBA16 PNG.
+        let base_img = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(15, 7, |x, y| {
+            image::Rgba([
+                ((x * 2_000 + y * 500) & 0xffff) as u16,
+                ((x * 3_000 + y * 700) & 0xffff) as u16,
+                ((x * 4_000 + y * 900) & 0xffff) as u16,
+                ((x * 5_000 + y * 1_100) & 0xffff) as u16,
+            ])
+        }));
+        let mut base_png = Vec::new();
+        base_img
+            .write_to(&mut io::Cursor::new(&mut base_png), ImageFormat::Png)
+            .unwrap();
+        let idat_pos = base_png.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42_u16.to_le_bytes());
+        exif.extend_from_slice(&8_u32.to_le_bytes());
+        exif.extend_from_slice(&1_u16.to_le_bytes());
+        exif.extend_from_slice(&274_u16.to_le_bytes());
+        exif.extend_from_slice(&3_u16.to_le_bytes());
+        exif.extend_from_slice(&1_u32.to_le_bytes());
+        exif.extend_from_slice(&6_u16.to_le_bytes());
+        exif.extend_from_slice(&0_u16.to_le_bytes());
+        exif.extend_from_slice(&0_u32.to_le_bytes());
+        let mut rotated_png = Vec::new();
+        rotated_png.extend_from_slice(&base_png[..idat_pos]);
+        write_png_chunk(&mut rotated_png, *b"eXIf", &exif);
+        rotated_png.extend_from_slice(&base_png[idat_pos..]);
+        let rotated_path = dir.join("rgba16-rot90.png");
+        fs::write(&rotated_path, &rotated_png).unwrap();
+        let streamed_rot = open_image_grayscale(&rotated_path).unwrap();
+        let expected_rot = waraqa::into_grayscale(open_image_oriented(&rotated_path).unwrap());
+        assert_eq!(streamed_rot.dimensions(), (7, 15));
+        assert_eq!(streamed_rot.as_raw(), expected_rot.as_raw());
+
+        // Truncated PNG fails cleanly instead of returning a partial image.
+        let truncated_path = dir.join("truncated.png");
+        fs::write(&truncated_path, &base_png[..base_png.len() - 20]).unwrap();
+        assert!(open_image_grayscale(&truncated_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
