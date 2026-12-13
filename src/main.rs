@@ -2,6 +2,7 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -197,21 +198,33 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     Ok(img)
 }
 
-fn run() -> anyhow::Result<()> {
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            || cause
+                .downcast_ref::<serde_json::Error>()
+                .and_then(serde_json::Error::io_error_kind)
+                == Some(io::ErrorKind::BrokenPipe)
+    })
+}
+
+fn run(out: &mut impl Write) -> anyhow::Result<()> {
     let args = match parse_args(env::args_os().skip(1))? {
         Action::Help => {
-            println!("{}", usage());
+            writeln!(out, "{}", usage())?;
             return Ok(());
         }
         Action::Version => {
-            println!("waraqa {}", env!("CARGO_PKG_VERSION"));
+            writeln!(out, "waraqa {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(());
         }
         Action::Download { model, cache_dir } => {
             let cache = cache_dir.unwrap_or_else(default_cache_root);
             let model_dir = models::ensure(model, &cache)
                 .with_context(|| format!("ensuring {model} models in {}", cache.display()))?;
-            println!("Verified {model} models in {}", model_dir.display());
+            writeln!(out, "Verified {model} models in {}", model_dir.display())?;
             return Ok(());
         }
         Action::Run(args) => args,
@@ -261,11 +274,12 @@ fn run() -> anyhow::Result<()> {
                     .recognize_line(&img, LineCrop::AutoSplit)
                     .with_context(|| format!("recognizing line {}", path.display()))?;
                 if args.json {
-                    println!("{}", serde_json::to_string(&rec)?);
+                    serde_json::to_writer(&mut *out, &rec)?;
+                    writeln!(out)?;
                 } else if multi {
-                    println!("{}\t{}", path.display(), rec.text);
+                    writeln!(out, "{}\t{}", path.display(), rec.text)?;
                 } else {
-                    println!("{}", rec.text);
+                    writeln!(out, "{}", rec.text)?;
                 }
             }
             Mode::Page { .. } => {
@@ -273,27 +287,36 @@ fn run() -> anyhow::Result<()> {
                     .recognize_page(&img)
                     .with_context(|| format!("recognizing page {}", path.display()))?;
                 if args.json {
-                    println!("{}", serde_json::to_string(&page)?);
+                    serde_json::to_writer(&mut *out, &page)?;
+                    writeln!(out)?;
                 } else {
                     if multi {
-                        println!("--- {} ---", path.display());
+                        writeln!(out, "--- {} ---", path.display())?;
                     }
-                    println!("{}", page.text());
+                    writeln!(out, "{}", page.text())?;
                 }
             }
         }
     }
+    out.flush()?;
     Ok(())
 }
 
-fn main() -> ExitCode {
-    match run() {
+fn exit_for_result(result: anyhow::Result<()>, err_out: &mut impl Write) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(err) if is_broken_pipe(&err) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            let _ = writeln!(err_out, "error: {err:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    exit_for_result(run(&mut stdout), &mut stderr)
 }
 
 #[cfg(test)]
@@ -478,6 +501,53 @@ mod tests {
         assert_eq!(
             run.inputs,
             vec![PathBuf::from(bad_img), PathBuf::from(bad_dash)]
+        );
+    }
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated write failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(self.0, "simulated flush failure"))
+        }
+    }
+
+    #[test]
+    fn broken_pipe_and_stderr_write_errors_exit_cleanly_without_panicking() {
+        let rec = waraqa::Recognition {
+            text: "مرحبا".into(),
+            visual: "ابحرم".into(),
+            confidence: 0.99,
+        };
+        let mut bp = FailingWriter(io::ErrorKind::BrokenPipe);
+        let json_bp_err: anyhow::Error = serde_json::to_writer(&mut bp, &rec).unwrap_err().into();
+        assert!(is_broken_pipe(&json_bp_err));
+        let mut err_buf = Vec::new();
+        assert_eq!(
+            exit_for_result(Err(json_bp_err), &mut err_buf),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(err_buf, Vec::<u8>::new());
+
+        let io_bp_err: anyhow::Error = writeln!(&mut bp, "hello").unwrap_err().into();
+        assert!(is_broken_pipe(&io_bp_err));
+        assert_eq!(
+            exit_for_result(Err(io_bp_err), &mut err_buf),
+            ExitCode::SUCCESS
+        );
+
+        let mut other = FailingWriter(io::ErrorKind::PermissionDenied);
+        let other_err: anyhow::Error = serde_json::to_writer(&mut other, &rec).unwrap_err().into();
+        assert!(!is_broken_pipe(&other_err));
+        // Even if stderr itself fails to write, exit_for_result must not panic.
+        let mut failing_stderr = FailingWriter(io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            exit_for_result(Err(other_err), &mut failing_stderr),
+            ExitCode::FAILURE
         );
     }
 }
