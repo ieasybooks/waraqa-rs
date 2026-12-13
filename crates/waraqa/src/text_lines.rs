@@ -188,16 +188,21 @@ fn pad_replicate(src: &GrayImage, margin: usize) -> Result<GrayImage> {
         .ok_or_else(|| Error::InvalidInput("matching replicate pad buffer mismatch".into()))
 }
 
-fn preprocess_db(gray: &GrayImage) -> (usize, usize, Vec<f32>) {
-    let (w, h) = (gray.width() as usize, gray.height() as usize);
+fn db_target_size(w: usize, h: usize) -> (usize, usize) {
     let max_side = w.max(h);
     let ratio = if max_side > LONG_SIDE {
-        LONG_SIDE as f32 / max_side as f32
+        LONG_SIDE as f64 / max_side as f64
     } else {
-        1.0
+        1.0_f64
     };
-    let rh = ((((h as f32 * ratio).floor() / 32.0).round() as usize) * 32).max(32);
-    let rw = ((((w as f32 * ratio).floor() / 32.0).round() as usize) * 32).max(32);
+    let rh = ((((h as f64 * ratio).floor() / 32.0).round_ties_even() as usize) * 32).max(32);
+    let rw = ((((w as f64 * ratio).floor() / 32.0).round_ties_even() as usize) * 32).max(32);
+    (rh, rw)
+}
+
+fn preprocess_db(gray: &GrayImage) -> (usize, usize, Vec<f32>) {
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    let (rh, rw) = db_target_size(w, h);
     let resized = if rh == h && rw == w {
         gray.clone()
     } else {
@@ -584,5 +589,17 @@ mod tests {
         assert!((sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6);
         let (rh, rw, data) = preprocess_db(&prepared);
         assert_eq!((rh, rw, data.len()), (32, LONG_SIDE, 3 * 32 * LONG_SIDE));
+    }
+
+    #[test]
+    fn db_target_size_matches_python_f64_ties_to_even_rounding() {
+        // 1024x768 -> ratio 960/1024 = 0.9375 -> 720/32 = 22.5 -> ties-to-even 22 * 32 = 704.
+        assert_eq!(db_target_size(1024, 768), (704, 960));
+        // 464x352 -> 464/32 = 14.5 -> ties-to-even 14 * 32 = 448.
+        assert_eq!(db_target_size(464, 352), (352, 448));
+        // 496x352 -> 496/32 = 15.5 -> ties-to-even 16 * 32 = 512.
+        assert_eq!(db_target_size(496, 352), (352, 512));
+        // Tiny side clamps to minimum stride 32.
+        assert_eq!(db_target_size(10, 10), (32, 32));
     }
 }
