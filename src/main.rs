@@ -1372,43 +1372,93 @@ fn decode_png_rows_to_gray<R: io::BufRead + io::Seek>(
 ) -> anyhow::Result<image::GrayImage> {
     let (width, height) = decoder.dimensions();
     let color_type = decoder.color_type();
-    let pixel_count = usize::try_from(u64::from(width).saturating_mul(u64::from(height)))
+    let interlaced = decoder.reader.info().interlaced;
+    let total_pixels = u64::from(width).saturating_mul(u64::from(height));
+    let pixel_count = usize::try_from(total_pixels)
         .with_context(|| format!("grayscale buffer size overflow for {}", path.display()))?;
-    let line_len = decoder
-        .reader
-        .output_line_size(width)
-        .ok_or_else(|| anyhow::anyhow!("PNG scanline length overflow for {}", path.display()))?;
     let mut pixels = Vec::new();
     pixels
         .try_reserve_exact(pixel_count)
         .with_context(|| format!("allocating grayscale buffer for {}", path.display()))?;
-    let mut row_buf = Vec::new();
-    row_buf
-        .try_reserve_exact(line_len)
-        .with_context(|| format!("allocating PNG row buffer for {}", path.display()))?;
-    row_buf.resize(line_len, 0);
 
-    let mut rows_read = 0_u32;
-    while decoder
-        .reader
-        .read_row(&mut row_buf)
-        .map_err(png_error_to_image)
-        .with_context(|| format!("reading pixels of {}", path.display()))?
-        .is_some()
-    {
-        if rows_read >= height {
-            bail!("unexpected extra PNG rows in {}", path.display());
+    if interlaced {
+        pixels.resize(pixel_count, 0);
+        let bpp = usize::from(color_type.bytes_per_pixel());
+        let width_usize = usize::try_from(width)
+            .with_context(|| format!("PNG width overflow for {}", path.display()))?;
+        let mut gray_row = Vec::new();
+        gray_row
+            .try_reserve_exact(width_usize)
+            .with_context(|| format!("allocating grayscale row buffer for {}", path.display()))?;
+        let mut pixels_written = 0_u64;
+        while let Some(row) = decoder
+            .reader
+            .next_interlaced_row()
+            .map_err(png_error_to_image)
+            .with_context(|| format!("reading pixels of {}", path.display()))?
+        {
+            let png::InterlaceInfo::Adam7(adam7) = row.interlace() else {
+                bail!(
+                    "unexpected non-interlaced row in interlaced PNG {}",
+                    path.display()
+                );
+            };
+            let data = row.data();
+            if bpp == 0 || !data.len().is_multiple_of(bpp) {
+                bail!("invalid Adam7 PNG row length in {}", path.display());
+            }
+            let samples = u32::try_from(data.len() / bpp)
+                .with_context(|| format!("Adam7 row width overflow in {}", path.display()))?;
+            if samples == 0 {
+                continue;
+            }
+            gray_row.clear();
+            png_row_to_gray(color_type, samples, data, &mut gray_row)?;
+            png::expand_interlaced_row(&mut pixels, width_usize, &gray_row, adam7, 8);
+            pixels_written = pixels_written.saturating_add(u64::from(samples));
         }
-        png_row_to_gray(color_type, width, &row_buf, &mut pixels)?;
-        rows_read += 1;
+        if pixels_written != total_pixels {
+            bail!(
+                "incomplete interlaced PNG image {}: read {pixels_written}/{total_pixels} pixels",
+                path.display()
+            );
+        }
+    } else {
+        let line_len = decoder.reader.output_line_size(width).ok_or_else(|| {
+            anyhow::anyhow!("PNG scanline length overflow for {}", path.display())
+        })?;
+        let mut row_buf = Vec::new();
+        row_buf
+            .try_reserve_exact(line_len)
+            .with_context(|| format!("allocating PNG row buffer for {}", path.display()))?;
+        row_buf.resize(line_len, 0);
+
+        let mut rows_read = 0_u32;
+        while let Some(interlace) = decoder
+            .reader
+            .read_row(&mut row_buf)
+            .map_err(png_error_to_image)
+            .with_context(|| format!("reading pixels of {}", path.display()))?
+        {
+            if !matches!(interlace, png::InterlaceInfo::Null(_)) {
+                bail!(
+                    "unexpected interlaced row in non-interlaced PNG {}",
+                    path.display()
+                );
+            }
+            if rows_read >= height {
+                bail!("unexpected extra PNG rows in {}", path.display());
+            }
+            png_row_to_gray(color_type, width, &row_buf, &mut pixels)?;
+            rows_read += 1;
+        }
+        if rows_read != height || pixels.len() != pixel_count {
+            bail!(
+                "incomplete PNG image {}: read {rows_read}/{height} rows",
+                path.display()
+            );
+        }
     }
-    if rows_read != height || pixels.len() != pixel_count {
-        bail!(
-            "incomplete PNG image {}: read {rows_read}/{height} rows",
-            path.display()
-        );
-    }
-    drop(row_buf);
     drop(decoder);
     let mut gray = DynamicImage::ImageLuma8(
         image::GrayImage::from_raw(width, height, pixels)
@@ -1434,44 +1484,30 @@ fn open_image_grayscale(path: &Path) -> anyhow::Result<image::GrayImage> {
     if reader.format() == Some(ImageFormat::Png) {
         let buf_reader = reader.into_inner();
         let (mut decoder, png_budget) = open_png_decoder(path, buf_reader, file_len, &mut limits)?;
-        let info = decoder.reader.info();
-        if !info.interlaced && info.animation_control().is_none() {
-            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-            let (width, height) = decoder.dimensions();
-            let total_bytes = decoder.total_bytes();
-            // Keep all dimension, pixel, nominal expanded-byte, and metadata limits, while
-            // charging full-copy EXIF rotation against the streamed grayscale image (decoder
-            // and row buffer are dropped before rotating grayscale).
-            validate_decode_budget(
-                path,
-                width,
-                height,
-                total_bytes,
-                Orientation::NoTransforms,
-                png_budget.retained_bytes,
-                0,
-            )?;
-            let gray_bytes = u64::from(width).saturating_mul(u64::from(height));
-            validate_decode_budget(path, width, height, gray_bytes, orientation, 0, 0)?;
-            limits
-                .reserve(total_bytes)
-                .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
-            decoder
-                .set_limits(limits.clone())
-                .with_context(|| format!("applying decode limits to {}", path.display()))?;
-            return decode_png_rows_to_gray(path, decoder, orientation);
-        }
-        let orientation = reserve_decoder_limits(
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let (width, height) = decoder.dimensions();
+        let total_bytes = decoder.total_bytes();
+        // Keep all dimension, pixel, nominal expanded-byte, and metadata limits, while
+        // charging full-copy EXIF rotation against the streamed grayscale image (decoder
+        // and row buffer are dropped before rotating grayscale).
+        validate_decode_budget(
             path,
-            &mut decoder,
-            &mut limits,
+            width,
+            height,
+            total_bytes,
+            Orientation::NoTransforms,
             png_budget.retained_bytes,
             0,
         )?;
-        let mut img = DynamicImage::from_decoder(decoder)
-            .with_context(|| format!("reading pixels of {}", path.display()))?;
-        img.apply_orientation(orientation);
-        return Ok(waraqa::into_grayscale(img));
+        let gray_bytes = u64::from(width).saturating_mul(u64::from(height));
+        validate_decode_budget(path, width, height, gray_bytes, orientation, 0, 0)?;
+        limits
+            .reserve(total_bytes)
+            .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
+        decoder
+            .set_limits(limits.clone())
+            .with_context(|| format!("applying decode limits to {}", path.display()))?;
+        return decode_png_rows_to_gray(path, decoder, orientation);
     }
     Ok(waraqa::into_grayscale(open_non_png_oriented(
         path, reader, file_len, limits,
@@ -3271,5 +3307,111 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(gray.dimensions(), (h, w));
         assert_eq!(gray.get_pixel(0, 0).0, [255]);
+    }
+
+    #[test]
+    fn open_image_grayscale_streams_adam7_and_apng_matching_full_decode() {
+        const PASSES: [(usize, usize, usize, usize); 7] = [
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ];
+        let (w, h) = (19_u32, 13_u32);
+        let mut rgba16_pixels = Vec::with_capacity((w * h * 8) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                for ch in [
+                    ((x * 2_903 + y * 1_117) & 0xffff) as u16,
+                    ((x * 4_111 + y * 2_221) & 0xffff) as u16,
+                    ((x * 5_309 + y * 3_313) & 0xffff) as u16,
+                    ((x * 6_701 + y * 4_409) & 0xffff) as u16,
+                ] {
+                    rgba16_pixels.extend_from_slice(&ch.to_be_bytes());
+                }
+            }
+        }
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[16, 6, 0, 0, 1]);
+
+        let mut adam7_raw = Vec::new();
+        for (x0, y0, dx, dy) in PASSES {
+            for y in (y0..h as usize).step_by(dy) {
+                if x0 >= w as usize {
+                    continue;
+                }
+                adam7_raw.push(0);
+                for x in (x0..w as usize).step_by(dx) {
+                    let off = (y * w as usize + x) * 8;
+                    adam7_raw.extend_from_slice(&rgba16_pixels[off..off + 8]);
+                }
+            }
+        }
+        let adam7_idat = zlib_stored(&adam7_raw);
+        let dir = std::env::temp_dir().join(format!("waraqa-adam7-apng-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut static_interlaced = b"\x89PNG\r\n\x1a\n".to_vec();
+        write_png_chunk(&mut static_interlaced, *b"IHDR", &ihdr);
+        write_png_chunk(&mut static_interlaced, *b"IDAT", &adam7_idat);
+        write_png_chunk(&mut static_interlaced, *b"IEND", &[]);
+
+        let mut apng_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng_bytes, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            enc.set_animated(2, 0).unwrap();
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba16_pixels).unwrap();
+            writer
+                .write_image_data(&vec![0u8; rgba16_pixels.len()])
+                .unwrap();
+        }
+
+        let make_fctl = |seq: u32, fw: u32, fh: u32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(26);
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&fw.to_be_bytes());
+            b.extend_from_slice(&fh.to_be_bytes());
+            b.extend_from_slice(&0_u64.to_be_bytes());
+            b.extend_from_slice(&[0, 1, 0, 4, 0, 0]);
+            b
+        };
+        let mut fdat = 2_u32.to_be_bytes().to_vec();
+        fdat.extend_from_slice(&zlib_stored(&[0u8; 9]));
+        let mut interlaced_apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        write_png_chunk(&mut interlaced_apng, *b"IHDR", &ihdr);
+        write_png_chunk(&mut interlaced_apng, *b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        write_png_chunk(&mut interlaced_apng, *b"fcTL", &make_fctl(0, w, h));
+        write_png_chunk(&mut interlaced_apng, *b"IDAT", &adam7_idat);
+        write_png_chunk(&mut interlaced_apng, *b"fcTL", &make_fctl(1, 1, 1));
+        write_png_chunk(&mut interlaced_apng, *b"fdAT", &fdat);
+        write_png_chunk(&mut interlaced_apng, *b"IEND", &[]);
+
+        let mut baseline: Option<Vec<u8>> = None;
+        for (name, bytes) in [
+            ("rgba16-adam7.png", static_interlaced),
+            ("rgba16-apng.png", apng_bytes),
+            ("rgba16-adam7-apng.png", interlaced_apng),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            let got = open_image_grayscale(&path).unwrap();
+            let exp = waraqa::into_grayscale(open_image_oriented(&path).unwrap());
+            assert_eq!(got.dimensions(), exp.dimensions(), "{name}");
+            assert_eq!(got.as_raw(), exp.as_raw(), "{name}");
+            if let Some(ref base) = baseline {
+                assert_eq!(got.as_raw(), base, "{name}");
+            } else {
+                baseline = Some(got.into_raw());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
