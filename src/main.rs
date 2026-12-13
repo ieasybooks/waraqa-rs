@@ -1434,6 +1434,33 @@ fn open_image_grayscale(path: &Path) -> anyhow::Result<image::GrayImage> {
     if reader.format() == Some(ImageFormat::Png) {
         let buf_reader = reader.into_inner();
         let (mut decoder, png_budget) = open_png_decoder(path, buf_reader, file_len, &mut limits)?;
+        let info = decoder.reader.info();
+        if !info.interlaced && info.animation_control().is_none() {
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            let (width, height) = decoder.dimensions();
+            let total_bytes = decoder.total_bytes();
+            // Keep all dimension, pixel, nominal expanded-byte, and metadata limits, while
+            // charging full-copy EXIF rotation against the streamed grayscale image (decoder
+            // and row buffer are dropped before rotating grayscale).
+            validate_decode_budget(
+                path,
+                width,
+                height,
+                total_bytes,
+                Orientation::NoTransforms,
+                png_budget.retained_bytes,
+                0,
+            )?;
+            let gray_bytes = u64::from(width).saturating_mul(u64::from(height));
+            validate_decode_budget(path, width, height, gray_bytes, orientation, 0, 0)?;
+            limits
+                .reserve(total_bytes)
+                .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
+            decoder
+                .set_limits(limits.clone())
+                .with_context(|| format!("applying decode limits to {}", path.display()))?;
+            return decode_png_rows_to_gray(path, decoder, orientation);
+        }
         let orientation = reserve_decoder_limits(
             path,
             &mut decoder,
@@ -1441,10 +1468,6 @@ fn open_image_grayscale(path: &Path) -> anyhow::Result<image::GrayImage> {
             png_budget.retained_bytes,
             0,
         )?;
-        let info = decoder.reader.info();
-        if !info.interlaced && info.animation_control().is_none() {
-            return decode_png_rows_to_gray(path, decoder, orientation);
-        }
         let mut img = DynamicImage::from_decoder(decoder)
             .with_context(|| format!("reading pixels of {}", path.display()))?;
         img.apply_orientation(orientation);
@@ -3190,5 +3213,63 @@ mod tests {
         assert!(open_image_grayscale(&truncated_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_image_grayscale_budgets_exif_rotation_against_grayscale_not_full_color() {
+        // 6000x5800 RGBA16 has nominal expanded size 278.4 MB (< 512 MiB), so a full-color
+        // Rotate90 copy would be 556.8 MB (> 512 MiB), whereas rotating the streamed grayscale
+        // image only takes 69.6 MB total.
+        let (w, h) = (6000_u32, 5800_u32);
+        let mut raw_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut raw_png, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().unwrap();
+            let mut stream = writer.stream_writer().unwrap();
+            let row = vec![0xff_u8; (w as usize) * 8];
+            for _ in 0..h {
+                stream.write_all(&row).unwrap();
+            }
+            stream.finish().unwrap();
+        }
+        let idat_pos = raw_png.windows(4).position(|win| win == b"IDAT").unwrap() - 4;
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42_u16.to_le_bytes());
+        exif.extend_from_slice(&8_u32.to_le_bytes());
+        exif.extend_from_slice(&1_u16.to_le_bytes());
+        exif.extend_from_slice(&274_u16.to_le_bytes());
+        exif.extend_from_slice(&3_u16.to_le_bytes());
+        exif.extend_from_slice(&1_u32.to_le_bytes());
+        exif.extend_from_slice(&6_u16.to_le_bytes());
+        exif.extend_from_slice(&0_u16.to_le_bytes());
+        exif.extend_from_slice(&0_u32.to_le_bytes());
+        let mut png_bytes = Vec::with_capacity(raw_png.len() + exif.len() + 16);
+        png_bytes.extend_from_slice(&raw_png[..idat_pos]);
+        write_png_chunk(&mut png_bytes, *b"eXIf", &exif);
+        png_bytes.extend_from_slice(&raw_png[idat_pos..]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "waraqa-png-rot-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rgba16-rot90-large.png");
+        fs::write(&path, &png_bytes).unwrap();
+
+        // Full-color oriented decode still rejects 2 * 278.4 MB > 512 MiB.
+        assert!(open_image_oriented(&path).is_err());
+        // Streamed grayscale decode succeeds and rotates to (5800, 6000).
+        let gray = open_image_grayscale(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(gray.dimensions(), (h, w));
+        assert_eq!(gray.get_pixel(0, 0).0, [255]);
     }
 }
