@@ -72,10 +72,21 @@ fn verify_loaded_identity(requested: &Path, mapped: Option<&Path>) -> Result<Pat
 }
 
 fn find_in_ld_library_path(ld_library_path: Option<&OsStr>, library_name: &str) -> Option<PathBuf> {
+    find_in_ld_library_path_from(ld_library_path, library_name, Path::new("."))
+}
+
+fn find_in_ld_library_path_from(
+    ld_library_path: Option<&OsStr>,
+    library_name: &str,
+    cwd: &Path,
+) -> Option<PathBuf> {
     let raw = ld_library_path?;
+    if raw.is_empty() {
+        return None;
+    }
     for dir in std::env::split_paths(raw) {
         let search_dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
+            cwd
         } else {
             dir.as_path()
         };
@@ -286,6 +297,29 @@ mod tests {
         let via_ld = find_in_ld_library_path(Some(ld_value.as_os_str()), "libonnxruntime.so");
         let via_explicit = resolve_runtime_path(Some(explicit_alias), "libonnxruntime.so").unwrap();
         assert_eq!(via_ld, Some(via_explicit));
+    }
+
+    #[test]
+    fn empty_ld_library_path_is_ignored_while_nonempty_empty_component_searches_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd_lib = dir.path().join("libonnxruntime.so");
+        std::fs::write(&cwd_lib, b"elf").unwrap();
+        let canon = cwd_lib.canonicalize().unwrap();
+
+        assert_eq!(
+            find_in_ld_library_path_from(Some(OsStr::new("")), "libonnxruntime.so", dir.path()),
+            None
+        );
+        let nonempty_leading =
+            std::env::join_paths([Path::new(""), Path::new("/no/such/dir")]).unwrap();
+        assert_eq!(
+            find_in_ld_library_path_from(
+                Some(nonempty_leading.as_os_str()),
+                "libonnxruntime.so",
+                dir.path()
+            ),
+            Some(canon)
+        );
     }
 
     #[cfg(target_os = "linux")]
