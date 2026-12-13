@@ -137,50 +137,157 @@ pub fn verify_reader(model: Model, directory: &Path) -> Result<()> {
 /// Return a verified cached model directory, downloading missing files atomically.
 ///
 /// Corrupt existing files are reported without deleting user data. Downloads write
-/// to a private staging directory and rename into place only after every digest passes.
+/// to a private staging directory and move into place only after every digest passes.
 #[cfg(feature = "download")]
 pub fn ensure(model: Model, cache_root: &Path) -> Result<PathBuf> {
-    use std::fs;
-    use std::io::ErrorKind;
+    ensure_files(&model_dir(model, cache_root), files(model))
+}
+
+/// Return a verified cached model directory containing at least the reader ONNX checkpoint
+/// (sufficient for line-only OCR), downloading the reader atomically if absent.
+///
+/// Corrupt existing files are reported without deleting user data.
+#[cfg(feature = "download")]
+pub fn ensure_reader(model: Model, cache_root: &Path) -> Result<PathBuf> {
+    ensure_files(
+        &model_dir(model, cache_root),
+        std::slice::from_ref(reader_file(model)),
+    )
+}
+
+#[cfg(feature = "download")]
+fn ensure_files(directory: &Path, required: &[ModelFile]) -> Result<PathBuf> {
     use std::time::Duration;
 
     use reqwest::blocking::Client;
 
-    let directory = model_dir(model, cache_root);
-    if directory.exists() {
-        verify(model, &directory)?;
-        return Ok(directory);
-    }
-    let parent = directory
-        .parent()
-        .ok_or_else(|| Error::Model("invalid cache path".into()))?;
-    fs::create_dir_all(parent)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".download-")
-        .tempdir_in(parent)?;
-    let client = Client::builder()
-        .user_agent(concat!("waraqa-rs/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_mins(15))
-        .build()
-        .map_err(|error| Error::Model(error.to_string()))?;
+    let mut client: Option<Client> = None;
+    ensure_files_with(directory, required, |expected, dest| {
+        let http = if let Some(c) = client.as_ref() {
+            c
+        } else {
+            let built = Client::builder()
+                .user_agent(concat!("waraqa-rs/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_mins(15))
+                .build()
+                .map_err(|error| Error::Model(error.to_string()))?;
+            client.insert(built)
+        };
+        download(http, expected, dest)
+    })
+}
 
-    for expected in files(model) {
-        download(&client, expected, &staging.path().join(expected.name))?;
-    }
-    match fs::rename(staging.path(), &directory) {
-        Ok(()) => {
-            let _ = staging.keep();
-            Ok(directory)
+#[cfg(feature = "download")]
+fn ensure_files_with<F>(directory: &Path, required: &[ModelFile], mut fetch: F) -> Result<PathBuf>
+where
+    F: FnMut(&ModelFile, &Path) -> Result<()>,
+{
+    use std::fs;
+    use std::io::ErrorKind;
+
+    match fs::metadata(directory) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(Error::Model(format!(
+                    "{} exists and is not a directory",
+                    directory.display()
+                )));
+            }
+            let mut missing = Vec::new();
+            for expected in required {
+                let target = directory.join(expected.name);
+                match fs::symlink_metadata(&target) {
+                    Ok(_) => verify_file(&target, expected)?,
+                    Err(error) if error.kind() == ErrorKind::NotFound => missing.push(expected),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if missing.is_empty() {
+                return Ok(directory.to_path_buf());
+            }
+            let staging = tempfile::Builder::new()
+                .prefix(".download-")
+                .tempdir_in(directory)?;
+            for expected in &missing {
+                let staged = staging.path().join(expected.name);
+                fetch(expected, &staged)?;
+                verify_file(&staged, expected)?;
+            }
+            for expected in &missing {
+                let staged = staging.path().join(expected.name);
+                let dest = directory.join(expected.name);
+                install_staged_file(&staged, &dest, expected)?;
+            }
+            for expected in required {
+                verify_file(&directory.join(expected.name), expected)?;
+            }
+            Ok(directory.to_path_buf())
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            verify(model, &directory)?;
-            Ok(directory)
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let parent = directory
+                .parent()
+                .ok_or_else(|| Error::Model("invalid cache path".into()))?;
+            fs::create_dir_all(parent)?;
+            let staging = tempfile::Builder::new()
+                .prefix(".download-")
+                .tempdir_in(parent)?;
+            for expected in required {
+                let staged = staging.path().join(expected.name);
+                fetch(expected, &staged)?;
+                verify_file(&staged, expected)?;
+            }
+            match fs::rename(staging.path(), directory) {
+                Ok(()) => {
+                    let _ = staging.keep();
+                    Ok(directory.to_path_buf())
+                }
+                Err(rename_err)
+                    if matches!(
+                        rename_err.kind(),
+                        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    // Another process created the directory concurrently; install any missing
+                    // staged files without overwriting existing data.
+                    for expected in required {
+                        let dest = directory.join(expected.name);
+                        match fs::symlink_metadata(&dest) {
+                            Ok(_) => verify_file(&dest, expected)?,
+                            Err(err) if err.kind() == ErrorKind::NotFound => {
+                                install_staged_file(
+                                    &staging.path().join(expected.name),
+                                    &dest,
+                                    expected,
+                                )?;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                    Ok(directory.to_path_buf())
+                }
+                Err(rename_err) => Err(rename_err.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(feature = "download")]
+fn install_staged_file(staged: &Path, dest: &Path, expected: &ModelFile) -> Result<()> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    match fs::hard_link(staged, dest) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => verify_file(dest, expected),
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            if fs::symlink_metadata(dest).is_ok() {
+                verify_file(dest, expected)
+            } else {
+                fs::rename(staged, dest)?;
+                Ok(())
+            }
         }
         Err(error) => Err(error.into()),
     }
@@ -337,7 +444,94 @@ mod tests {
         let corrupt = target.join(Model::V1.reader_filename());
         std::fs::write(&corrupt, b"corrupt").unwrap();
         assert!(ensure(Model::V1, cache.path()).is_err());
+        assert!(ensure_reader(Model::V1, cache.path()).is_err());
         assert_eq!(std::fs::read(&corrupt).unwrap(), b"corrupt");
+    }
+
+    #[cfg(feature = "download")]
+    #[test]
+    fn ensure_files_with_supports_reader_only_and_atomic_backfill_while_rejecting_corrupt() {
+        let reader_bytes = b"reader-weights";
+        let lines_bytes = b"detector-weights";
+        let reader_spec = ModelFile {
+            name: "v1.onnx",
+            url: "https://example.invalid/v1.onnx",
+            bytes: reader_bytes.len() as u64,
+            sha256: "5e43de7432f1c323050260c1a0edf95f79eefa03133513a3bce92af4897dd092",
+        };
+        let lines_spec = ModelFile {
+            name: "lines.onnx",
+            url: "https://example.invalid/lines.onnx",
+            bytes: lines_bytes.len() as u64,
+            sha256: "57fe0bf687f0192504036615b8466c729517d9595f98e7de11a3a9ab3c879191",
+        };
+        assert_eq!(
+            hex_digest(&Sha256::digest(reader_bytes)),
+            reader_spec.sha256
+        );
+        assert_eq!(hex_digest(&Sha256::digest(lines_bytes)), lines_spec.sha256);
+
+        let cache = tempfile::tempdir().unwrap();
+        let target = model_dir(Model::V1, cache.path());
+
+        // 1. Reader-only provisioning downloads only v1.onnx.
+        let mut fetched: Vec<&'static str> = Vec::new();
+        ensure_files_with(&target, &[reader_spec], |spec, dest| {
+            fetched.push(spec.name);
+            let payload: &[u8] = if spec.name == reader_spec.name {
+                reader_bytes
+            } else {
+                lines_bytes
+            };
+            std::fs::write(dest, payload)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fetched, vec!["v1.onnx"]);
+        assert!(target.join("v1.onnx").is_file());
+        assert!(!target.join("lines.onnx").exists());
+
+        // Second reader-only call hits cache with zero downloads.
+        fetched.clear();
+        ensure_files_with(&target, &[reader_spec], |spec, _dest| {
+            fetched.push(spec.name);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fetched, Vec::<&str>::new());
+
+        // 2. Full ensure backfills ONLY the missing lines.onnx atomically.
+        ensure_files_with(&target, &[reader_spec, lines_spec], |spec, dest| {
+            fetched.push(spec.name);
+            let payload: &[u8] = if spec.name == reader_spec.name {
+                reader_bytes
+            } else {
+                lines_bytes
+            };
+            std::fs::write(dest, payload)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fetched, vec!["lines.onnx"]);
+        verify_file(&target.join("v1.onnx"), &reader_spec).unwrap();
+        verify_file(&target.join("lines.onnx"), &lines_spec).unwrap();
+
+        // 3. Corrupt existing file alongside a missing file aborts before any download.
+        let bad_dir = cache.path().join("bad-cache").join("v1");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("v1.onnx"), b"corrupt-reader").unwrap();
+        fetched.clear();
+        let err = ensure_files_with(&bad_dir, &[reader_spec, lines_spec], |spec, _dest| {
+            fetched.push(spec.name);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Model(_)));
+        assert_eq!(fetched, Vec::<&str>::new());
+        assert_eq!(
+            std::fs::read(bad_dir.join("v1.onnx")).unwrap(),
+            b"corrupt-reader"
+        );
     }
 
     #[test]

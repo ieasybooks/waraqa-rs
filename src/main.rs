@@ -216,8 +216,14 @@ fn run() -> anyhow::Result<()> {
         }
         ModelSource::Cache(cache_dir) => {
             let cache = cache_dir.unwrap_or_else(default_cache_root);
-            models::ensure(args.model, &cache)
-                .with_context(|| format!("ensuring {} models in {}", args.model, cache.display()))?
+            let dir = models::model_dir(args.model, &cache);
+            if !needs_lines && models::verify_reader(args.model, &dir).is_ok() {
+                dir
+            } else {
+                models::ensure(args.model, &cache).with_context(|| {
+                    format!("ensuring {} models in {}", args.model, cache.display())
+                })?
+            }
         }
     };
 
