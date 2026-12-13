@@ -245,10 +245,33 @@ fn group_rows(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Vec<usize>> {
 }
 
 fn detect_columns(candidates: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Box2D> {
-    let cols: Vec<Vec<usize>> = columns(candidates, boxes, hm)
+    let mut cols: Vec<Vec<usize>> = columns(candidates, boxes, hm)
         .into_iter()
         .filter(|c| c.len() >= 2)
         .collect();
+    if cols.len() >= 3 {
+        // Drop stacks of vertically isolated gutter headings that never share a y-band
+        // with any line in another column (matches Python `rules.py:_detect_columns`).
+        let filtered: Vec<Vec<usize>> = cols
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| {
+                let shares_band = col.iter().any(|&i| {
+                    let bi = boxes[i];
+                    cols.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != idx
+                            && other
+                                .iter()
+                                .any(|&j| bi.y0 < boxes[j].y1 && bi.y1 > boxes[j].y0)
+                    })
+                });
+                shares_band.then(|| col.clone())
+            })
+            .collect();
+        if filtered.len() >= 2 {
+            cols = filtered;
+        }
+    }
     if cols.len() < 2 {
         return Vec::new();
     }
@@ -620,6 +643,28 @@ mod tests {
         assert_eq!(
             order_lines(&boxes, 1000.0, 1400.0),
             vec![0, 2, 4, 5, 7, 1, 3, 6, 8]
+        );
+    }
+
+    #[test]
+    fn repeated_gutter_headings_divide_sections_instead_of_forming_third_column() {
+        // Exact 10-box geometry from Python `test_turath_book_pipeline.py:1780`:
+        // two vertically isolated narrow gutter headings (470..530) separating two 2-column sections.
+        let boxes = vec![
+            Box2D::new(470.0, 40.0, 530.0, 72.0), // 0: section 1 gutter heading
+            Box2D::new(540.0, 110.0, 900.0, 140.0), // 1: s1 right 1
+            Box2D::new(540.0, 155.0, 900.0, 185.0), // 2: s1 right 2
+            Box2D::new(100.0, 110.0, 460.0, 140.0), // 3: s1 left 1
+            Box2D::new(100.0, 155.0, 460.0, 185.0), // 4: s1 left 2
+            Box2D::new(470.0, 250.0, 530.0, 282.0), // 5: section 2 gutter heading
+            Box2D::new(540.0, 320.0, 900.0, 350.0), // 6: s2 right 1
+            Box2D::new(540.0, 365.0, 900.0, 395.0), // 7: s2 right 2
+            Box2D::new(100.0, 320.0, 460.0, 350.0), // 8: s2 left 1
+            Box2D::new(100.0, 365.0, 460.0, 395.0), // 9: s2 left 2
+        ];
+        assert_eq!(
+            order_lines(&boxes, 1000.0, 1400.0),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
     }
 
