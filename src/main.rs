@@ -216,6 +216,23 @@ fn validate_decode_budget(
     Ok(())
 }
 
+fn reserve_decoder_limits(
+    path: &Path,
+    decoder: &mut impl ImageDecoder,
+    limits: &mut Limits,
+) -> anyhow::Result<()> {
+    let (width, height) = decoder.dimensions();
+    let total_bytes = decoder.total_bytes();
+    validate_decode_budget(path, width, height, total_bytes)?;
+    limits
+        .reserve(total_bytes)
+        .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
+    decoder
+        .set_limits(limits.clone())
+        .with_context(|| format!("applying decode limits to {}", path.display()))?;
+    Ok(())
+}
+
 fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     let mut reader = ImageReader::open(path)
         .with_context(|| format!("opening image {}", path.display()))?
@@ -225,13 +242,11 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
+    reader.limits(limits.clone());
     let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
-    let (width, height) = decoder.dimensions();
-    let total_bytes = decoder.total_bytes();
-    validate_decode_budget(path, width, height, total_bytes)?;
+    reserve_decoder_limits(path, &mut decoder, &mut limits)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("reading pixels of {}", path.display()))?;
@@ -646,5 +661,60 @@ mod tests {
         );
         assert!(validate_decode_budget(Path::new("wide.png"), 70_000, 1, 70_000).is_err());
         validate_decode_budget(Path::new("normal.png"), 4_000, 3_000, 36_000_000).unwrap();
+    }
+
+    #[test]
+    fn reserve_decoder_limits_deducts_output_bytes_before_applying_decoder_limits() {
+        struct BudgetCheckingDecoder {
+            dims: (u32, u32),
+            color: image::ColorType,
+            scratch_bytes: u64,
+            seen_remaining_alloc: Option<u64>,
+        }
+
+        impl ImageDecoder for BudgetCheckingDecoder {
+            fn dimensions(&self) -> (u32, u32) {
+                self.dims
+            }
+
+            fn color_type(&self) -> image::ColorType {
+                self.color
+            }
+
+            fn read_image(self, _buf: &mut [u8]) -> image::ImageResult<()> {
+                Ok(())
+            }
+
+            fn read_image_boxed(self: Box<Self>, _buf: &mut [u8]) -> image::ImageResult<()> {
+                Ok(())
+            }
+
+            fn set_limits(&mut self, mut limits: Limits) -> image::ImageResult<()> {
+                self.seen_remaining_alloc = limits.max_alloc;
+                limits.reserve(self.scratch_bytes)
+            }
+        }
+
+        // Mirrors 7,500 x 7,000 RGBA16 (420 MB output + 420 MB deflate strip scratch > 512 MiB).
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_DECODE_SIDE);
+        limits.max_image_height = Some(MAX_DECODE_SIDE);
+        limits.max_alloc = Some(MAX_DECODE_BYTES);
+        let mut decoder = BudgetCheckingDecoder {
+            dims: (7_500, 7_000),
+            color: image::ColorType::Rgba16,
+            scratch_bytes: 420_000_000,
+            seen_remaining_alloc: None,
+        };
+        let err = reserve_decoder_limits(Path::new("page16.tiff"), &mut decoder, &mut limits)
+            .unwrap_err();
+        assert_eq!(
+            decoder.seen_remaining_alloc,
+            Some(MAX_DECODE_BYTES - 420_000_000)
+        );
+        assert!(
+            format!("{err:#}").contains("applying decode limits"),
+            "{err:#}"
+        );
     }
 }
