@@ -53,12 +53,10 @@ pub(crate) fn environment(runtime_path: Option<&Path>) -> Result<Environment> {
     if let Some(actual) = find_loaded_library(&library_name) {
         verify_loaded_identity(&requested, Some(&actual))?;
     }
-    let env = ort::init_from(&requested)
-        .map_err(inference_error)?
-        .build()
-        .map_err(inference_error)?;
-    let mapped = find_loaded_library(&library_name);
+    let builder = ort::init_from(&requested).map_err(inference_error)?;
+    let mapped = find_loaded_ort_library().or_else(|| find_loaded_library(&library_name));
     let identity = verify_loaded_identity(&requested, mapped.as_deref())?;
+    let env = builder.build().map_err(inference_error)?;
     *loaded = Some((identity, env.clone()));
     Ok(env)
 }
@@ -128,6 +126,44 @@ fn find_loaded_library_in_proc_maps(maps: &str, library_name: &str) -> Option<Pa
             return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
         }
     }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_mapping_for_addr_in_proc_maps(maps: &str, addr: usize) -> Option<PathBuf> {
+    for line in maps.lines() {
+        let Some(range) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some((start_hex, end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let Ok(start) = usize::from_str_radix(start_hex, 16) else {
+            continue;
+        };
+        let Ok(end) = usize::from_str_radix(end_hex, 16) else {
+            continue;
+        };
+        if start <= addr && addr < end {
+            let path = Path::new(proc_maps_pathname(line)?);
+            return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_loaded_ort_library() -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let api = ort::api();
+    let api_addr = std::ptr::from_ref(api) as usize;
+    let fn_addr = api.GetErrorCode as usize;
+    find_mapping_for_addr_in_proc_maps(&maps, api_addr)
+        .or_else(|| find_mapping_for_addr_in_proc_maps(&maps, fn_addr))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_loaded_ort_library() -> Option<PathBuf> {
     None
 }
 
@@ -263,6 +299,43 @@ mod tests {
         );
         let via_maps = find_loaded_library_in_proc_maps(&maps, "libonnxruntime.so");
         assert_eq!(via_maps, Some(via_explicit));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_maps_addr_lookup_resolves_custom_named_runtime_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_lib = dir.path().join("host-ort.so");
+        std::fs::write(&custom_lib, b"elf").unwrap();
+        let expected = custom_lib.canonicalize().unwrap();
+
+        let maps = format!(
+            "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n\
+             7f0000100000-7f0000200000 r-xp 00000000 08:01 12345 {}\n",
+            custom_lib.display()
+        );
+        // Filename-based search misses `host-ort.so`, while address lookup finds it exactly.
+        assert_eq!(
+            find_loaded_library_in_proc_maps(&maps, "libonnxruntime.so"),
+            None
+        );
+        assert_eq!(
+            find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_0010_0000),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_001f_ffff),
+            Some(expected)
+        );
+        // End address is exclusive, and anonymous mappings return None.
+        assert_eq!(
+            find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_0020_0000),
+            None
+        );
+        assert_eq!(
+            find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_0000_0100),
+            None
+        );
     }
 
     #[test]
