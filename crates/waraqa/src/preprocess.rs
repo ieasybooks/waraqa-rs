@@ -819,7 +819,13 @@ impl PreparedLine {
                 bands,
                 ..
             } => {
-                let Some(&best) = bands.iter().max_by_key(|&&(a, b)| b.saturating_sub(a)) else {
+                let Some(best) = bands.iter().copied().reduce(|best, band| {
+                    if band.1.saturating_sub(band.0) > best.1.saturating_sub(best.0) {
+                        band
+                    } else {
+                        best
+                    }
+                }) else {
                     return vec![read];
                 };
                 crop_bands(read, &ink, &soft, height, &[best])
@@ -1337,6 +1343,31 @@ mod tests {
         }
         assert_eq!(prepare_line_crops(&gray).finish_split(None).len(), 2);
         assert_eq!(prepare_line_crops(&gray).finish_single().len(), 1);
+    }
+
+    #[test]
+    fn finish_single_picks_first_tied_band_matching_python() {
+        // Two equal-height (16px) stacked bands with distinct widths (top: 80px, bottom: 200px).
+        // Python's max(bands, key=height) returns the first (top) band on an exact height tie.
+        let mut gray = GrayImage::from_pixel(300, 120, Luma([250]));
+        for y in 20..36 {
+            for x in 40..120 {
+                gray.put_pixel(x, y, Luma([10]));
+            }
+        }
+        for y in 74..90 {
+            for x in 40..240 {
+                gray.put_pixel(x, y, Luma([10]));
+            }
+        }
+        let crops = prepare_line_crops(&gray).finish_single();
+        assert_eq!(crops.len(), 1);
+        // Top band is 80px wide (+ ~12px horizontal margin); bottom band would be > 200px wide.
+        assert!(
+            crops[0].width() < 140,
+            "expected first (narrower) tied band, got width {}",
+            crops[0].width()
+        );
     }
 
     #[test]
