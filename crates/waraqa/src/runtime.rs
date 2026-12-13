@@ -82,6 +82,7 @@ fn find_in_ld_library_path(ld_library_path: Option<&OsStr>, library_name: &str) 
     None
 }
 
+#[cfg(target_os = "linux")]
 fn proc_maps_pathname(line: &str) -> Option<&str> {
     let mut rest = line;
     for _ in 0..5 {
@@ -96,6 +97,7 @@ fn proc_maps_pathname(line: &str) -> Option<&str> {
     Some(path.strip_suffix(" (deleted)").unwrap_or(path))
 }
 
+#[cfg(target_os = "linux")]
 fn find_loaded_library_in_proc_maps(maps: &str, library_name: &str) -> Option<PathBuf> {
     let versioned_prefix = format!("{library_name}.");
     for line in maps.lines() {
@@ -203,27 +205,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real_dir = dir.path().join("lib dir");
         std::fs::create_dir_all(&real_dir).unwrap();
-        let real_lib = real_dir.join("libonnxruntime.so.1.31.0");
-        std::fs::write(&real_lib, b"elf").unwrap();
 
         #[cfg(unix)]
-        let linked = {
+        let explicit_alias = {
+            let real_lib = real_dir.join("libonnxruntime.so.1.31.0");
+            std::fs::write(&real_lib, b"elf").unwrap();
             let link = real_dir.join("libonnxruntime.so");
             std::os::unix::fs::symlink(&real_lib, &link).unwrap();
             link
         };
         #[cfg(not(unix))]
-        let linked = {
-            let copy = real_dir.join("libonnxruntime.so");
-            std::fs::write(&copy, b"elf").unwrap();
-            copy
+        let explicit_alias = {
+            let real_lib = real_dir.join("libonnxruntime.so");
+            std::fs::write(&real_lib, b"dll").unwrap();
+            // Compare two equivalent path spellings of the same file.
+            real_dir.join(".").join("libonnxruntime.so")
         };
 
         let ld_value = std::env::join_paths([dir.path().join("missing"), real_dir]).unwrap();
         let via_ld = find_in_ld_library_path(Some(ld_value.as_os_str()), "libonnxruntime.so");
-        let via_explicit = resolve_runtime_path(Some(linked.clone()), "libonnxruntime.so").unwrap();
-        assert_eq!(via_ld, Some(via_explicit.clone()));
+        let via_explicit = resolve_runtime_path(Some(explicit_alias), "libonnxruntime.so").unwrap();
+        assert_eq!(via_ld, Some(via_explicit));
+    }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_maps_resolves_versioned_symlink_and_paths_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("lib dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_lib = real_dir.join("libonnxruntime.so.1.31.0");
+        std::fs::write(&real_lib, b"elf").unwrap();
+        let link = real_dir.join("libonnxruntime.so");
+        std::os::unix::fs::symlink(&real_lib, &link).unwrap();
+
+        let via_explicit = resolve_runtime_path(Some(link), "libonnxruntime.so").unwrap();
         let maps = format!(
             "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n\
              7f0000100000-7f0000200000 r-xp 00000000 08:01 12345 {}\n",
