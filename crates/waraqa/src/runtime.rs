@@ -3,6 +3,7 @@
 //! Multi-model host binaries can initialize one shared [`ort::environment::Environment`]
 //! and pass it to [`crate::Waraqa::load_with_environment`].
 
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -106,33 +107,6 @@ fn verify_loaded_identity(
         return Ok(actual.clone());
     }
     Ok(identity_from_path(requested))
-}
-
-fn find_in_ld_library_path(ld_library_path: Option<&OsStr>, library_name: &str) -> Option<PathBuf> {
-    find_in_ld_library_path_from(ld_library_path, library_name, Path::new("."))
-}
-
-fn find_in_ld_library_path_from(
-    ld_library_path: Option<&OsStr>,
-    library_name: &str,
-    cwd: &Path,
-) -> Option<PathBuf> {
-    let raw = ld_library_path?;
-    if raw.is_empty() {
-        return None;
-    }
-    for dir in std::env::split_paths(raw) {
-        let search_dir = if dir.as_os_str().is_empty() {
-            cwd
-        } else {
-            dir.as_path()
-        };
-        let candidate = search_dir.join(library_name);
-        if candidate.is_file() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
-        }
-    }
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -298,11 +272,9 @@ fn resolve_runtime_path(requested: Option<PathBuf>, library_name: &str) -> Resul
             "place {library_name} beside the executable, or supply an explicit path via load_with_runtime / ORT_DYLIB_PATH"
         )));
     }
-    if let Some(found) =
-        find_in_ld_library_path(std::env::var_os("LD_LIBRARY_PATH").as_deref(), library_name)
-    {
-        return Ok(found);
-    }
+    // Defer default resolution to the platform dynamic loader (`dlopen`) so native search rules
+    // such as `$ORIGIN`, `glibc-hwcaps`, `DT_RUNPATH`, and `LD_LIBRARY_PATH` separators apply
+    // unchanged; `find_loaded_ort_library` verifies the active mapped identity afterward.
     Ok(library_name.into())
 }
 
@@ -353,54 +325,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ld_library_path_and_explicit_path_resolve_to_identical_canonical_identity() {
+    fn explicit_path_canonicalizes_and_default_path_defers_to_loader_on_unix() {
         let dir = tempfile::tempdir().unwrap();
         let real_dir = dir.path().join("lib dir");
         std::fs::create_dir_all(&real_dir).unwrap();
 
         #[cfg(unix)]
-        let explicit_alias = {
+        let (expected, explicit_alias) = {
             let real_lib = real_dir.join("libonnxruntime.so.1.31.0");
             std::fs::write(&real_lib, b"elf").unwrap();
             let link = real_dir.join("libonnxruntime.so");
             std::os::unix::fs::symlink(&real_lib, &link).unwrap();
-            link
+            (real_lib.canonicalize().unwrap(), link)
         };
         #[cfg(not(unix))]
-        let explicit_alias = {
+        let (expected, explicit_alias) = {
             let real_lib = real_dir.join("libonnxruntime.so");
             std::fs::write(&real_lib, b"dll").unwrap();
-            // Compare two equivalent path spellings of the same file.
-            real_dir.join(".").join("libonnxruntime.so")
+            (
+                real_lib.canonicalize().unwrap(),
+                real_dir.join(".").join("libonnxruntime.so"),
+            )
         };
 
-        let ld_value = std::env::join_paths([dir.path().join("missing"), real_dir]).unwrap();
-        let via_ld = find_in_ld_library_path(Some(ld_value.as_os_str()), "libonnxruntime.so");
         let via_explicit = resolve_runtime_path(Some(explicit_alias), "libonnxruntime.so").unwrap();
-        assert_eq!(via_ld, Some(via_explicit));
-    }
+        assert_eq!(via_explicit, expected);
 
-    #[test]
-    fn empty_ld_library_path_is_ignored_while_nonempty_empty_component_searches_cwd() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd_lib = dir.path().join("libonnxruntime.so");
-        std::fs::write(&cwd_lib, b"elf").unwrap();
-        let canon = cwd_lib.canonicalize().unwrap();
-
-        assert_eq!(
-            find_in_ld_library_path_from(Some(OsStr::new("")), "libonnxruntime.so", dir.path()),
-            None
-        );
-        let nonempty_leading =
-            std::env::join_paths([Path::new(""), Path::new("/no/such/dir")]).unwrap();
-        assert_eq!(
-            find_in_ld_library_path_from(
-                Some(nonempty_leading.as_os_str()),
-                "libonnxruntime.so",
-                dir.path()
-            ),
-            Some(canon)
-        );
+        let default_res = resolve_runtime_path(None, "libonnxruntime.so");
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(default_res.is_err());
+        } else {
+            assert_eq!(default_res.unwrap(), PathBuf::from("libonnxruntime.so"));
+        }
     }
 
     #[cfg(target_os = "linux")]
