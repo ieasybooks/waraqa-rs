@@ -50,20 +50,36 @@ pub(crate) fn environment(runtime_path: Option<&Path>) -> Result<Environment> {
         }
         return Ok(env.clone());
     }
+    if let Some(actual) = find_loaded_library(&library_name) {
+        verify_loaded_identity(&requested, Some(&actual))?;
+    }
     let env = ort::init_from(&requested)
         .map_err(inference_error)?
         .build()
         .map_err(inference_error)?;
-    let identity = canonical_loaded_identity(requested, &library_name);
+    let mapped = find_loaded_library(&library_name);
+    let identity = verify_loaded_identity(&requested, mapped.as_deref())?;
     *loaded = Some((identity, env.clone()));
     Ok(env)
 }
 
-fn canonical_loaded_identity(requested: PathBuf, library_name: &str) -> PathBuf {
-    if requested.is_absolute() {
-        return requested.canonicalize().unwrap_or(requested);
+fn verify_loaded_identity(requested: &Path, mapped: Option<&Path>) -> Result<PathBuf> {
+    if let Some(actual) = mapped {
+        if requested.is_absolute() && actual != requested {
+            return Err(inference_error(format!(
+                "ONNX Runtime is already loaded from {}; cannot switch to {} in the same process",
+                actual.display(),
+                requested.display()
+            )));
+        }
+        return Ok(actual.to_path_buf());
     }
-    find_loaded_library(library_name).unwrap_or(requested)
+    if requested.is_absolute() {
+        return Ok(requested
+            .canonicalize()
+            .unwrap_or_else(|_| requested.to_path_buf()));
+    }
+    Ok(requested.to_path_buf())
 }
 
 fn find_in_ld_library_path(ld_library_path: Option<&OsStr>, library_name: &str) -> Option<PathBuf> {
@@ -247,5 +263,34 @@ mod tests {
         );
         let via_maps = find_loaded_library_in_proc_maps(&maps, "libonnxruntime.so");
         assert_eq!(via_maps, Some(via_explicit));
+    }
+
+    #[test]
+    fn verify_loaded_identity_rejects_mismatched_already_mapped_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_a = dir.path().join("libonnxruntime-a.so");
+        let lib_b = dir.path().join("libonnxruntime-b.so");
+        std::fs::write(&lib_a, b"a").unwrap();
+        std::fs::write(&lib_b, b"b").unwrap();
+        let canon_a = lib_a.canonicalize().unwrap();
+        let canon_b = lib_b.canonicalize().unwrap();
+
+        // Requesting library B when library A is already mapped must error instead of caching B.
+        let err = verify_loaded_identity(&canon_b, Some(&canon_a))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already loaded from"), "{err}");
+
+        // Requesting the actually mapped library (or bare soname) returns the mapped identity.
+        assert_eq!(
+            verify_loaded_identity(&canon_a, Some(&canon_a)).unwrap(),
+            canon_a
+        );
+        assert_eq!(
+            verify_loaded_identity(Path::new("libonnxruntime.so"), Some(&canon_a)).unwrap(),
+            canon_a
+        );
+        // When platform cannot inspect mapped libraries, canonical requested path is returned.
+        assert_eq!(verify_loaded_identity(&canon_b, None).unwrap(), canon_b);
     }
 }
