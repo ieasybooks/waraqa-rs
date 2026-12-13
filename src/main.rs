@@ -426,6 +426,221 @@ fn orientation_requires_copy(orientation: Orientation) -> bool {
     )
 }
 
+fn read_u8_opt<R: Read>(reader: &mut R) -> Option<u8> {
+    let mut b = [0u8; 1];
+    reader.read_exact(&mut b).ok()?;
+    Some(b[0])
+}
+
+fn read_u16_be_opt<R: Read>(reader: &mut R) -> Option<u16> {
+    let mut b = [0u8; 2];
+    reader.read_exact(&mut b).ok()?;
+    Some(u16::from_be_bytes(b))
+}
+
+struct JpegFrameInfo {
+    is_progressive: bool,
+    width: u32,
+    height: u32,
+    components: Vec<(u8, u8)>,
+}
+
+fn scan_jpeg_headers<R: Read + Seek>(reader: &mut R) -> (Option<JpegFrameInfo>, Option<u8>) {
+    let mut soi = [0u8; 2];
+    if reader.read_exact(&mut soi).is_err() || soi != [0xff, 0xd8] {
+        return (None, None);
+    }
+
+    let mut sof: Option<JpegFrameInfo> = None;
+    let mut first_sos_components: Option<u8> = None;
+    let mut last_byte = 0u8;
+
+    while let Some(mut m) = read_u8_opt(reader) {
+        // Mirror `zune-jpeg`'s marker scan: skip fill `0xFF` bytes and `0x00` stuffing.
+        if (m == 0xff || m == 0x00) && last_byte == 0xff {
+            while m == 0xff || m == 0x00 {
+                last_byte = m;
+                let Some(next) = read_u8_opt(reader) else {
+                    last_byte = 0;
+                    break;
+                };
+                m = next;
+            }
+        }
+        if last_byte != 0xff {
+            last_byte = m;
+            continue;
+        }
+        last_byte = 0;
+
+        match m {
+            0x01 | 0xd0..=0xd8 => {}
+            0xd9 => break,
+            0xc0..=0xc2 => {
+                let Some(length) = read_u16_be_opt(reader) else {
+                    break;
+                };
+                if length < 8 || sof.is_some() {
+                    break;
+                }
+                let mut payload = vec![0u8; usize::from(length - 2)];
+                if reader.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let height = u16::from_be_bytes([payload[1], payload[2]]);
+                let width = u16::from_be_bytes([payload[3], payload[4]]);
+                let num_components = payload[5];
+                if num_components == 0
+                    || num_components > 4
+                    || payload.len() != 6 + 3 * usize::from(num_components)
+                {
+                    break;
+                }
+                let mut components = Vec::with_capacity(usize::from(num_components));
+                let mut valid = true;
+                for i in 0..usize::from(num_components) {
+                    let hv = payload[6 + 3 * i + 1];
+                    let h = hv >> 4;
+                    let v = hv & 0x0f;
+                    if h == 0 || v == 0 {
+                        valid = false;
+                        break;
+                    }
+                    components.push((h, v));
+                }
+                if !valid {
+                    break;
+                }
+                sof = Some(JpegFrameInfo {
+                    is_progressive: m == 0xc2,
+                    width: u32::from(width),
+                    height: u32::from(height),
+                    components,
+                });
+            }
+            0xda => {
+                let Some(length) = read_u16_be_opt(reader) else {
+                    break;
+                };
+                if length < 3 {
+                    break;
+                }
+                first_sos_components = read_u8_opt(reader);
+                break;
+            }
+            _ => {
+                let Some(length) = read_u16_be_opt(reader) else {
+                    break;
+                };
+                if length < 2 {
+                    break;
+                }
+                if reader
+                    .seek(io::SeekFrom::Current(i64::from(length - 2)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    (sof, first_sos_components)
+}
+
+fn jpeg_scratch_bytes(frame: &JpegFrameInfo, first_sos_components: Option<u8>) -> u64 {
+    if frame.width == 0 || frame.height == 0 {
+        return 0;
+    }
+
+    let (mcu_x, mcu_y, is_interleaved, effective): (u64, u64, bool, Vec<(u64, u64)>) =
+        if frame.components.len() == 1 {
+            (
+                u64::from(frame.width).div_ceil(8),
+                u64::from(frame.height).div_ceil(8),
+                false,
+                vec![(1, 1)],
+            )
+        } else {
+            let h_max = frame
+                .components
+                .iter()
+                .map(|&(h, _)| u64::from(h))
+                .max()
+                .unwrap_or(1);
+            let v_max = frame
+                .components
+                .iter()
+                .map(|&(_, v)| u64::from(v))
+                .max()
+                .unwrap_or(1);
+            (
+                u64::from(frame.width).div_ceil(h_max * 8),
+                u64::from(frame.height).div_ceil(v_max * 8),
+                h_max != 1 || v_max != 1,
+                frame
+                    .components
+                    .iter()
+                    .map(|&(h, v)| (u64::from(h), u64::from(v)))
+                    .collect(),
+            )
+        };
+
+    // Single-MCU-row `raw_coeff` + upsampler scratch allocated by both baseline and progressive paths.
+    let mut scratch = effective.iter().fold(0u64, |acc, &(h, v)| {
+        acc.saturating_add(
+            mcu_x
+                .saturating_mul(h)
+                .saturating_mul(v)
+                .saturating_mul(128),
+        )
+    });
+    if is_interleaved {
+        let max_stride = effective
+            .iter()
+            .map(|&(h, _)| mcu_x.saturating_mul(h).saturating_mul(8))
+            .max()
+            .unwrap_or(0);
+        scratch = scratch.saturating_add(max_stride.saturating_mul(16));
+    }
+
+    // Full-frame `Vec<i16>` coefficient planes allocated by `zune-jpeg` in
+    // `decode_mcu_ycbcr_progressive` (SOF2) and `decode_mcu_ycbcr_baseline` when the first SOS
+    // does not include all components.
+    let needs_coeff_planes = frame.is_progressive
+        || first_sos_components.is_some_and(|ns| usize::from(ns) != frame.components.len());
+    if needs_coeff_planes {
+        let plane_bytes = effective.iter().fold(0u64, |acc, &(h, v)| {
+            let comp_bytes = mcu_x
+                .saturating_mul(mcu_y)
+                .saturating_mul(h)
+                .saturating_mul(v)
+                .saturating_mul(64)
+                .saturating_mul(2);
+            acc.saturating_add(comp_bytes)
+        });
+        scratch = scratch.saturating_add(plane_bytes);
+    }
+
+    scratch
+}
+
+/// Estimates `zune-jpeg`'s live working scratch allocations (MCU-row buffers plus full-frame
+/// `i16` coefficient planes for progressive `SOF2` or separate-component sequential scans)
+/// without buffering entropy-coded image data.
+fn inspect_jpeg_decode_scratch<R: Read + Seek>(path: &Path, reader: &mut R) -> anyhow::Result<u64> {
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding JPEG {}", path.display()))?;
+    let (sof, first_sos_components) = scan_jpeg_headers(reader);
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding JPEG {}", path.display()))?;
+    Ok(sof
+        .as_ref()
+        .map_or(0, |frame| jpeg_scratch_bytes(frame, first_sos_components)))
+}
+
 fn validate_decode_budget(
     path: &Path,
     width: u32,
@@ -433,6 +648,7 @@ fn validate_decode_budget(
     total_bytes: u64,
     orientation: Orientation,
     retained_input_bytes: u64,
+    decoder_scratch_bytes: u64,
 ) -> anyhow::Result<()> {
     if width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE {
         bail!(
@@ -447,10 +663,12 @@ fn validate_decode_budget(
             path.display()
         );
     }
-    let decode_peak = total_bytes.saturating_add(retained_input_bytes);
+    let decode_peak = total_bytes
+        .saturating_add(retained_input_bytes)
+        .saturating_add(decoder_scratch_bytes);
     if decode_peak > MAX_DECODE_BYTES {
         bail!(
-            "image {} decoded buffer size {total_bytes} bytes plus {retained_input_bytes} buffered input bytes ({width}x{height}) exceeds memory limit of {MAX_DECODE_BYTES} bytes",
+            "image {} decode peak {decode_peak} bytes ({total_bytes} output + {retained_input_bytes} retained + {decoder_scratch_bytes} decoder scratch, {width}x{height}) exceeds memory limit of {MAX_DECODE_BYTES} bytes",
             path.display()
         );
     }
@@ -471,6 +689,7 @@ fn reserve_decoder_limits(
     decoder: &mut impl ImageDecoder,
     limits: &mut Limits,
     retained_input_bytes: u64,
+    decoder_scratch_bytes: u64,
 ) -> anyhow::Result<Orientation> {
     let (width, height) = decoder.dimensions();
     let total_bytes = decoder.total_bytes();
@@ -482,9 +701,10 @@ fn reserve_decoder_limits(
         total_bytes,
         orientation,
         retained_input_bytes,
+        decoder_scratch_bytes,
     )?;
     limits
-        .reserve(total_bytes)
+        .reserve(total_bytes.saturating_add(decoder_scratch_bytes))
         .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
     decoder
         .set_limits(limits.clone())
@@ -506,18 +726,19 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     let mut reader_limits = limits.clone();
-    let retained_input_bytes = match reader.format() {
+    let (retained_input_bytes, decoder_scratch_bytes) = match reader.format() {
         Some(ImageFormat::Jpeg) => {
             let mut buf_reader = reader.into_inner();
             buf_reader
                 .get_mut()
                 .tighten_limit(path, MAX_BUFFERED_INPUT_BYTES, file_len)?;
+            let scratch = inspect_jpeg_decode_scratch(path, &mut buf_reader)?;
             reader = ImageReader::with_format(buf_reader, ImageFormat::Jpeg);
             limits.reserve(file_len).with_context(|| {
                 format!("reserving encoded input buffer for {}", path.display())
             })?;
             reader_limits = limits.clone();
-            file_len
+            (file_len, scratch)
         }
         Some(ImageFormat::Png) => {
             let mut buf_reader = reader.into_inner();
@@ -527,16 +748,21 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
                 .reserve(png_budget.retained_bytes)
                 .with_context(|| format!("reserving PNG metadata buffer for {}", path.display()))?;
             reader_limits.max_alloc = Some(png_budget.decoder_alloc_limit);
-            png_budget.retained_bytes
+            (png_budget.retained_bytes, 0)
         }
-        _ => 0,
+        _ => (0, 0),
     };
     reader.limits(reader_limits);
     let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
-    let orientation =
-        reserve_decoder_limits(path, &mut decoder, &mut limits, retained_input_bytes)?;
+    let orientation = reserve_decoder_limits(
+        path,
+        &mut decoder,
+        &mut limits,
+        retained_input_bytes,
+        decoder_scratch_bytes,
+    )?;
     let mut img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("reading pixels of {}", path.display()))?;
     img.apply_orientation(orientation);
@@ -953,6 +1179,7 @@ mod tests {
                 600 * 1024 * 1024,
                 Orientation::NoTransforms,
                 0,
+                0,
             )
             .is_err()
         );
@@ -964,6 +1191,7 @@ mod tests {
                 70_000,
                 Orientation::NoTransforms,
                 0,
+                0,
             )
             .is_err()
         );
@@ -973,6 +1201,7 @@ mod tests {
             3_000,
             36_000_000,
             Orientation::NoTransforms,
+            0,
             0,
         )
         .unwrap();
@@ -995,6 +1224,7 @@ mod tests {
                 336_000_000,
                 in_place,
                 0,
+                0,
             )
             .unwrap();
         }
@@ -1011,6 +1241,7 @@ mod tests {
                 336_000_000,
                 allocating,
                 0,
+                0,
             )
             .unwrap_err();
             assert!(format!("{err:#}").contains("EXIF orientation"), "{err:#}");
@@ -1023,6 +1254,7 @@ mod tests {
             MAX_DECODE_BYTES / 2,
             Orientation::Rotate90,
             0,
+            0,
         )
         .unwrap();
         assert!(
@@ -1032,6 +1264,7 @@ mod tests {
                 4_096,
                 MAX_DECODE_BYTES / 2 + 1,
                 Orientation::Rotate90,
+                0,
                 0,
             )
             .is_err()
@@ -1081,7 +1314,7 @@ mod tests {
             scratch_bytes: 420_000_000,
             seen_remaining_alloc: None,
         };
-        let err = reserve_decoder_limits(Path::new("page16.tiff"), &mut decoder, &mut limits, 0)
+        let err = reserve_decoder_limits(Path::new("page16.tiff"), &mut decoder, &mut limits, 0, 0)
             .unwrap_err();
         assert_eq!(
             decoder.seen_remaining_alloc,
@@ -1133,6 +1366,7 @@ mod tests {
             400 * 1024 * 1024,
             Orientation::NoTransforms,
             100 * 1024 * 1024,
+            0,
         )
         .unwrap();
         assert!(
@@ -1143,6 +1377,7 @@ mod tests {
                 420 * 1024 * 1024,
                 Orientation::NoTransforms,
                 100 * 1024 * 1024,
+                0,
             )
             .is_err()
         );
@@ -1257,6 +1492,132 @@ mod tests {
         let file_len = f.metadata().unwrap().len();
         let budget = inspect_png_metadata(&moderate_exif, &mut f, file_len).unwrap();
         assert_eq!(budget.retained_bytes, (16 + 15) * 1024 * 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn minimal_jpeg_headers(
+        sof_marker: u8,
+        width: u16,
+        height: u16,
+        sampling: &[(u8, u8)],
+        sos_components: u8,
+    ) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        // Minimal 8-bit quantization table 0 so `zune-jpeg` can parse headers.
+        out.extend_from_slice(&[0xff, 0xdb, 0x00, 67, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0 / SOF2 frame header.
+        let frame_header_len = (8 + 3 * sampling.len()) as u16;
+        out.extend_from_slice(&[0xff, sof_marker]);
+        out.extend_from_slice(&frame_header_len.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.push(sampling.len() as u8);
+        for (i, &(h, v)) in sampling.iter().enumerate() {
+            out.push((i + 1) as u8);
+            out.push((h << 4) | v);
+            out.push(0);
+        }
+        // Minimal SOS header declaring `sos_components` in the first scan.
+        let scan_header_len = (6 + 2 * usize::from(sos_components)) as u16;
+        out.extend_from_slice(&[0xff, 0xda]);
+        out.extend_from_slice(&scan_header_len.to_be_bytes());
+        out.push(sos_components);
+        for i in 0..sos_components {
+            out.push(i + 1);
+            out.push(0x00);
+        }
+        out.extend_from_slice(&[0x00, 0x3f, 0x00]);
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn inspect_jpeg_decode_scratch_accounts_for_progressive_and_separate_scans() {
+        let dir = std::env::temp_dir().join(format!("waraqa-jpeg-scratch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 8000x8000 4:4:4 progressive CMYK: 4 * 1000 * 1000 * 128 = 512,000,000 coefficient bytes.
+        let cmyk_prog = minimal_jpeg_headers(0xc2, 8_000, 8_000, &[(1, 1); 4], 1);
+        let cmyk_prog_scratch = inspect_jpeg_decode_scratch(
+            Path::new("cmyk-prog.jpg"),
+            &mut io::Cursor::new(&cmyk_prog),
+        )
+        .unwrap();
+        assert_eq!(cmyk_prog_scratch, 512_000_000 + 512_000);
+        let cmyk_prog_path = dir.join("cmyk-prog.jpg");
+        fs::write(&cmyk_prog_path, &cmyk_prog).unwrap();
+        let err = open_image_oriented(&cmyk_prog_path).unwrap_err();
+        assert!(format!("{err:#}").contains("decoder scratch"), "{err:#}");
+
+        // 8000x8000 4:4:4 progressive RGB: 3 * 128M = 384M scratch + 192M output > 512 MiB.
+        let rgb_prog = minimal_jpeg_headers(0xc2, 8_000, 8_000, &[(1, 1); 3], 1);
+        let rgb_prog_scratch =
+            inspect_jpeg_decode_scratch(Path::new("rgb-prog.jpg"), &mut io::Cursor::new(&rgb_prog))
+                .unwrap();
+        assert_eq!(rgb_prog_scratch, 384_000_000 + 384_000);
+        let rgb_prog_path = dir.join("rgb-prog.jpg");
+        fs::write(&rgb_prog_path, &rgb_prog).unwrap();
+        let err = open_image_oriented(&rgb_prog_path).unwrap_err();
+        assert!(format!("{err:#}").contains("decoder scratch"), "{err:#}");
+
+        // 8000x8000 4:4:4 separate-component sequential CMYK (SOF0 with SOS ns=1 < 4) also
+        // allocates full-frame i16 coefficient planes in `zune-jpeg` and must be rejected.
+        let cmyk_separate = minimal_jpeg_headers(0xc0, 8_000, 8_000, &[(1, 1); 4], 1);
+        let cmyk_separate_scratch = inspect_jpeg_decode_scratch(
+            Path::new("cmyk-sep.jpg"),
+            &mut io::Cursor::new(&cmyk_separate),
+        )
+        .unwrap();
+        assert_eq!(cmyk_separate_scratch, 512_000_000 + 512_000);
+        let cmyk_sep_path = dir.join("cmyk-sep.jpg");
+        fs::write(&cmyk_sep_path, &cmyk_separate).unwrap();
+        let err = open_image_oriented(&cmyk_sep_path).unwrap_err();
+        assert!(format!("{err:#}").contains("decoder scratch"), "{err:#}");
+
+        // Interleaved sequential CMYK & RGB (SOF0 with all components in first SOS) only allocate
+        // one MCU row of scratch and stay well within the 512 MiB decode budget.
+        let cmyk_interleaved = minimal_jpeg_headers(0xc0, 8_000, 8_000, &[(1, 1); 4], 4);
+        let cmyk_interleaved_scratch = inspect_jpeg_decode_scratch(
+            Path::new("cmyk-seq.jpg"),
+            &mut io::Cursor::new(&cmyk_interleaved),
+        )
+        .unwrap();
+        assert_eq!(cmyk_interleaved_scratch, 512_000);
+        validate_decode_budget(
+            Path::new("cmyk-seq.jpg"),
+            8_000,
+            8_000,
+            192_000_000,
+            Orientation::NoTransforms,
+            3_000_350,
+            cmyk_interleaved_scratch,
+        )
+        .unwrap();
+
+        // 4:2:0 subsampled progressive 2000x3000 RGB accounts for sampling factors and fits easily.
+        let small_prog = minimal_jpeg_headers(0xc2, 2_000, 3_000, &[(2, 2), (1, 1), (1, 1)], 1);
+        let small_prog_scratch = inspect_jpeg_decode_scratch(
+            Path::new("small-prog.jpg"),
+            &mut io::Cursor::new(&small_prog),
+        )
+        .unwrap();
+        // mcu_x = ceil(2000/16) = 125, mcu_y = ceil(3000/16) = 188
+        // planes = 125 * 188 * (4 + 1 + 1) * 128 = 18,048,000
+        // row_scratch = 125 * 6 * 128 + (125 * 2 * 8) * 16 = 96,000 + 32,000 = 128,000
+        assert_eq!(small_prog_scratch, 18_048_000 + 128_000);
+        validate_decode_budget(
+            Path::new("small-prog.jpg"),
+            2_000,
+            3_000,
+            18_000_000,
+            Orientation::NoTransforms,
+            1_000_000,
+            small_prog_scratch,
+        )
+        .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
