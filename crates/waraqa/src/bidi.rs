@@ -455,4 +455,26 @@ mod tests {
             "Figure 1: لاثم (ABC)"
         );
     }
+
+    #[test]
+    fn numeric_only_strings_match_python_bidi_policy() {
+        // European-digit-only strings have no RTL characters and pass through unchanged.
+        assert_eq!(logical_from_visual("-123"), "-123");
+        assert_eq!(logical_from_visual("10 - 25"), "10 - 25");
+        assert_eq!(logical_from_visual("(123)"), "(123)");
+
+        // Arabic-Indic digit strings (BidiClass::AN) resolve under an RTL paragraph base (base=1),
+        // matching Python `waraqa.bidi.logical_from_visual` and round-tripping via `visual_label`.
+        for (visual, expected_logical) in [
+            ("-١٢٣", "١٢٣-"),
+            ("١٢٣-", "-١٢٣"),
+            ("١٠ - ٢٥", "٢٥ - ١٠"),
+            ("٢٥ - ١٠", "١٠ - ٢٥"),
+            ("(١٢٣)", "(١٢٣)"),
+        ] {
+            let logical = logical_from_visual(visual);
+            assert_eq!(logical, expected_logical, "visual={visual:?}");
+            assert_eq!(visual_label(&logical, 1), visual, "round-trip={visual:?}");
+        }
+    }
 }
