@@ -755,190 +755,882 @@ impl WebpBitstream {
     }
 }
 
-fn read_le_u32_prefix<R: Read>(reader: &mut R, avail: u64) -> Option<(u32, u32)> {
-    let take = usize::try_from(avail.min(4)).unwrap_or(4);
-    if take == 0 {
-        return None;
-    }
-    let mut bytes = [0u8; 4];
-    for slot in &mut bytes[..take] {
-        *slot = read_u8_opt(reader)?;
-    }
-    Some((u32::from_le_bytes(bytes), (take as u32) * 8))
+const VP8L_DECODER_OVERHEAD: u64 = 16 * 1024;
+const VP8L_CODE_LENGTH_CODES: usize = 19;
+const VP8L_CODE_LENGTH_ORDER: [usize; VP8L_CODE_LENGTH_CODES] = [
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+const VP8L_ALPHABET_SIZES: [u16; 5] = [256 + 24, 256, 256, 256, 40];
+const VP8L_MAX_TABLE_BITS: usize = 10;
+const VP8L_MAX_CODE_LEN: usize = 15;
+#[rustfmt::skip]
+const VP8L_DISTANCE_MAP: [(i8, i8); 120] = [
+    (0, 1),  (1, 0),  (1, 1),  (-1, 1), (0, 2),  (2, 0),  (1, 2),  (-1, 2),
+    (2, 1),  (-2, 1), (2, 2),  (-2, 2), (0, 3),  (3, 0),  (1, 3),  (-1, 3),
+    (3, 1),  (-3, 1), (2, 3),  (-2, 3), (3, 2),  (-3, 2), (0, 4),  (4, 0),
+    (1, 4),  (-1, 4), (4, 1),  (-4, 1), (3, 3),  (-3, 3), (2, 4),  (-2, 4),
+    (4, 2),  (-4, 2), (0, 5),  (3, 4),  (-3, 4), (4, 3),  (-4, 3), (5, 0),
+    (1, 5),  (-1, 5), (5, 1),  (-5, 1), (2, 5),  (-2, 5), (5, 2),  (-5, 2),
+    (4, 4),  (-4, 4), (3, 5),  (-3, 5), (5, 3),  (-5, 3), (0, 6),  (6, 0),
+    (1, 6),  (-1, 6), (6, 1),  (-6, 1), (2, 6),  (-2, 6), (6, 2),  (-6, 2),
+    (4, 5),  (-4, 5), (5, 4),  (-5, 4), (3, 6),  (-3, 6), (6, 3),  (-6, 3),
+    (0, 7),  (7, 0),  (1, 7),  (-1, 7), (5, 5),  (-5, 5), (7, 1),  (-7, 1),
+    (4, 6),  (-4, 6), (6, 4),  (-6, 4), (2, 7),  (-2, 7), (7, 2),  (-7, 2),
+    (3, 7),  (-3, 7), (7, 3),  (-7, 3), (5, 6),  (-5, 6), (6, 5),  (-6, 5),
+    (8, 0),  (4, 7),  (-4, 7), (7, 4),  (-7, 4), (8, 1),  (8, 2),  (6, 6),
+    (-6, 6), (8, 3),  (5, 7),  (-5, 7), (7, 5),  (-7, 5), (8, 4),  (6, 7),
+    (-6, 7), (7, 6),  (-7, 6), (8, 5),  (7, 7),  (-7, 7), (8, 6),  (8, 7),
+];
+
+/// Mirrors `image-webp`'s `HuffmanTreeInner` layout to size `Vec<[HuffmanTree; 5]>` accurately.
+#[allow(dead_code)]
+enum MirrorVp8lHuffmanTree {
+    Single(u16),
+    Tree {
+        table_mask: u16,
+        primary_table: Vec<u16>,
+        secondary_table: Vec<u16>,
+    },
+}
+
+const VP8L_HUFFMAN_GROUP_BYTES: u64 = (std::mem::size_of::<MirrorVp8lHuffmanTree>() * 5) as u64;
+
+#[derive(Clone, Copy)]
+struct WebpChunkSpan {
+    offset: u64,
+    len: u64,
 }
 
 struct Vp8lScratch {
     /// Retained transform tables (`self.transforms`) plus fixed decoder overhead.
     transforms: u64,
-    /// Transient `decode_frame` peak (`color_cache` + `read_huffman_codes` entropy image).
+    /// Transient `decode_frame` peak (`color_cache` + entropy image + retained Huffman groups/tables).
     decode_peak: u64,
 }
 
-fn vp8l_block_table_bytes(width: u32, height: u32, size_bits: u32) -> u64 {
-    let block = 1_u32 << size_bits;
-    let bx = u64::from(width.div_ceil(block));
-    let by = u64::from(height.div_ceil(block));
-    bx.saturating_mul(by).saturating_mul(4)
+fn vp8l_subsample(size: u16, bits: u8) -> u16 {
+    ((u32::from(size) + (1_u32 << bits) - 1) >> bits) as u16
 }
 
-fn vp8l_meta_huffman_peak(width: u32, height: u32, huffman_bits: u32) -> u64 {
-    // `LosslessDecoder::read_huffman_codes` (`lossless/decoder/mod.rs:292-304`) holds both
-    // `data` (`4 * bx * by`) and `entropy_image` (`2 * bx * by`) live simultaneously.
-    let block = 1_u32 << huffman_bits;
-    let bx = u64::from(width.div_ceil(block));
-    let by = u64::from(height.div_ceil(block));
-    bx.saturating_mul(by).saturating_mul(6)
-}
-
-const VP8L_DECODER_OVERHEAD: u64 = 16 * 1024;
-const VP8L_MAX_COLOR_CACHE_BYTES: u64 = (1_u64 << 11) * 4;
-const VP8L_MAX_COLOR_INDEXING_BYTES: u64 = 256 * 4;
-
-fn vp8l_decode_peak_from_prefix(
-    xsize: u32,
-    height: u32,
-    mut bits: u32,
-    mut remaining_bits: u32,
-) -> u64 {
-    if remaining_bits < 1 {
-        return VP8L_MAX_COLOR_CACHE_BYTES.saturating_add(vp8l_meta_huffman_peak(xsize, height, 2));
+fn vp8l_next_codeword(mut codeword: u16, table_size: u16) -> u16 {
+    if codeword == table_size - 1 {
+        return codeword;
     }
-    let use_cc = (bits & 1) == 1;
-    bits >>= 1;
-    remaining_bits -= 1;
-    let mut peak = 0_u64;
-    if use_cc {
-        if remaining_bits < 4 {
-            return VP8L_MAX_COLOR_CACHE_BYTES
-                .saturating_add(vp8l_meta_huffman_peak(xsize, height, 2));
+    let adv = (u16::BITS - 1) - (codeword ^ (table_size - 1)).leading_zeros();
+    let bit = 1_u16 << adv;
+    codeword &= bit - 1;
+    codeword |= bit;
+    codeword
+}
+
+struct Vp8lBitReader<'a, R> {
+    reader: &'a mut R,
+    remaining: u64,
+    buf: [u8; 4096],
+    pos: usize,
+    len: usize,
+    bits: u64,
+    nbits: u8,
+}
+
+impl<'a, R: Read> Vp8lBitReader<'a, R> {
+    fn new(reader: &'a mut R, remaining: u64) -> Self {
+        Self {
+            reader,
+            remaining,
+            buf: [0u8; 4096],
+            pos: 0,
+            len: 0,
+            bits: 0,
+            nbits: 0,
         }
-        let cc_bits = (bits & 0x0f).min(11);
-        bits >>= 4;
-        remaining_bits -= 4;
-        peak = peak.saturating_add((1_u64 << cc_bits) * 4);
     }
-    if remaining_bits < 1 {
-        return peak.saturating_add(vp8l_meta_huffman_peak(xsize, height, 2));
-    }
-    let use_meta = (bits & 1) == 1;
-    bits >>= 1;
-    remaining_bits -= 1;
-    if use_meta {
-        let huffman_bits = if remaining_bits >= 3 {
-            (bits & 0b111) + 2
-        } else {
-            2
+
+    fn refill_bytes(&mut self) -> bool {
+        if self.pos < self.len {
+            return true;
+        }
+        if self.remaining == 0 {
+            return false;
+        }
+        let want =
+            usize::try_from(self.remaining.min(self.buf.len() as u64)).unwrap_or(self.buf.len());
+        let Ok(n) = self.reader.read(&mut self.buf[..want]) else {
+            self.remaining = 0;
+            return false;
         };
-        peak = peak.saturating_add(vp8l_meta_huffman_peak(xsize, height, huffman_bits));
+        if n == 0 {
+            self.remaining = 0;
+            return false;
+        }
+        self.pos = 0;
+        self.len = n;
+        self.remaining -= n as u64;
+        true
     }
-    peak
+
+    fn fill(&mut self) {
+        while self.nbits < 56 {
+            if !self.refill_bytes() {
+                break;
+            }
+            self.bits |= u64::from(self.buf[self.pos]) << self.nbits;
+            self.pos += 1;
+            self.nbits += 8;
+        }
+    }
+
+    fn peek(&self, num: u8) -> u64 {
+        self.bits & ((1_u64 << num) - 1)
+    }
+
+    fn consume(&mut self, num: u8) -> Option<()> {
+        if self.nbits < num {
+            return None;
+        }
+        self.bits >>= num;
+        self.nbits -= num;
+        Some(())
+    }
+
+    fn read_u32(&mut self, num: u8) -> Option<u32> {
+        if self.nbits < num {
+            self.fill();
+        }
+        let value = self.peek(num) as u32;
+        self.consume(num)?;
+        Some(value)
+    }
 }
 
-/// Estimates retained transform tables and transient Huffman/color-cache allocations in
-/// `image-webp`'s `LosslessDecoder` (`lossless/decoder/mod.rs:162-305`).
-///
-/// Whenever a table-bearing transform (`Predictor`, `Color`, or `ColorIndexing`) stops prefix
-/// inspection before the next transform header, conservatively bounds every remaining unseen
-/// transform (each of the 4 VP8L transform types may occur at most once) and main-image
-/// color-cache / meta-Huffman buffers using the current (possibly palette-shrunk) `xsize`.
-fn vp8l_scratch(width: u32, height: u32, prefix: Option<(u32, u32)>) -> Vp8lScratch {
-    let Some((mut bits, mut remaining_bits)) = prefix else {
-        let max_block = vp8l_block_table_bytes(width, height, 2);
-        return Vp8lScratch {
-            transforms: VP8L_DECODER_OVERHEAD
-                .saturating_add(max_block.saturating_mul(2))
-                .saturating_add(VP8L_MAX_COLOR_INDEXING_BYTES),
-            decode_peak: VP8L_MAX_COLOR_CACHE_BYTES
-                .saturating_add(vp8l_meta_huffman_peak(width, height, 2)),
-        };
+enum Vp8lHuffmanTree {
+    Single(u16),
+    Tree {
+        table_mask: u16,
+        primary_table: Vec<u16>,
+        secondary_table: Vec<u16>,
+    },
+}
+
+impl Vp8lHuffmanTree {
+    fn build_two(zero: u16, one: u16) -> Self {
+        Self::Tree {
+            table_mask: 1,
+            primary_table: vec![(1 << 12) | zero, (1 << 12) | one],
+            secondary_table: Vec::new(),
+        }
+    }
+
+    fn is_single(&self) -> bool {
+        matches!(self, Self::Single(_))
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Single(_) => 0,
+            Self::Tree {
+                primary_table,
+                secondary_table,
+                ..
+            } => ((primary_table.capacity() + secondary_table.capacity()) * 2) as u64,
+        }
+    }
+
+    fn build_implicit(code_lengths: &[u16]) -> Option<Self> {
+        let mut num_symbols = 0_usize;
+        let mut histogram = [0_usize; VP8L_MAX_CODE_LEN + 1];
+        for &length in code_lengths {
+            let len_idx = usize::from(length);
+            if len_idx > VP8L_MAX_CODE_LEN {
+                return None;
+            }
+            histogram[len_idx] += 1;
+            if length != 0 {
+                num_symbols += 1;
+            }
+        }
+        if num_symbols == 0 {
+            return None;
+        }
+        if num_symbols == 1 {
+            let sym = code_lengths.iter().position(|&x| x != 0)? as u16;
+            return Some(Self::Single(sym));
+        }
+
+        let mut max_length = VP8L_MAX_CODE_LEN;
+        while max_length > 1 && histogram[max_length] == 0 {
+            max_length -= 1;
+        }
+        let mut offsets = [0_usize; VP8L_MAX_CODE_LEN + 1];
+        let mut codespace_used = 0_usize;
+        offsets[1] = histogram[0];
+        for i in 1..max_length {
+            offsets[i + 1] = offsets[i] + histogram[i];
+            codespace_used = (codespace_used << 1) + histogram[i];
+        }
+        codespace_used = (codespace_used << 1) + histogram[max_length];
+        if codespace_used != (1_usize << max_length) {
+            return None;
+        }
+
+        let primary_bits = max_length.min(VP8L_MAX_TABLE_BITS);
+        let primary_len = 1_usize << primary_bits;
+        let primary_mask = (primary_len - 1) as u16;
+        let mut primary_table = vec![0_u16; primary_len];
+        let mut next_index = offsets;
+        let mut sorted_symbols = vec![0_u16; code_lengths.len()];
+        for (sym, &length) in code_lengths.iter().enumerate() {
+            let slot = usize::from(length);
+            sorted_symbols[next_index[slot]] = sym as u16;
+            next_index[slot] += 1;
+        }
+
+        let mut codeword = 0_u16;
+        let mut idx = histogram[0];
+        for (length, &count) in histogram.iter().enumerate().take(primary_bits + 1).skip(1) {
+            let table_end = 1_u16 << length;
+            for _ in 0..count {
+                let sym = sorted_symbols[idx];
+                idx += 1;
+                primary_table[usize::from(codeword)] = ((length as u16) << 12) | sym;
+                codeword = vp8l_next_codeword(codeword, table_end);
+            }
+            if length < primary_bits {
+                primary_table.copy_within(0..usize::from(table_end), usize::from(table_end));
+            }
+        }
+
+        let mut secondary_table = Vec::new();
+        if max_length > primary_bits {
+            let mut subtable_start = 0_usize;
+            let mut subtable_prefix = u16::MAX;
+            for (length, &count) in histogram
+                .iter()
+                .enumerate()
+                .take(max_length + 1)
+                .skip(primary_bits + 1)
+            {
+                let subtable_size = 1_usize << (length - primary_bits);
+                for _ in 0..count {
+                    if codeword & primary_mask != subtable_prefix {
+                        subtable_prefix = codeword & primary_mask;
+                        subtable_start = secondary_table.len();
+                        primary_table[usize::from(subtable_prefix)] =
+                            ((length as u16) << 12) | subtable_start as u16;
+                        secondary_table.resize(subtable_start + subtable_size, 0);
+                    }
+                    let sym = sorted_symbols[idx];
+                    idx += 1;
+                    secondary_table[subtable_start + usize::from(codeword >> primary_bits)] =
+                        (sym << 4) | (length as u16);
+                    codeword = vp8l_next_codeword(codeword, 1_u16 << length);
+                }
+                if length < max_length && codeword & primary_mask == subtable_prefix {
+                    secondary_table.extend_from_within(subtable_start..);
+                    primary_table[usize::from(subtable_prefix)] =
+                        (((length + 1) as u16) << 12) | subtable_start as u16;
+                }
+            }
+            if secondary_table.len() > 4096 {
+                return None;
+            }
+        }
+
+        Some(Self::Tree {
+            table_mask: primary_mask,
+            primary_table,
+            secondary_table,
+        })
+    }
+
+    fn read_symbol<R: Read>(&self, bits: &mut Vp8lBitReader<'_, R>) -> Option<u16> {
+        match self {
+            Self::Single(sym) => Some(*sym),
+            Self::Tree {
+                table_mask,
+                primary_table,
+                secondary_table,
+            } => {
+                let v = bits.bits as u16;
+                let entry = primary_table[usize::from(v & *table_mask)];
+                let len = entry >> 12;
+                if usize::from(len) <= VP8L_MAX_TABLE_BITS {
+                    bits.consume(len as u8)?;
+                    return Some(entry & 0x0fff);
+                }
+                let mask = (1_u16 << (usize::from(len) - VP8L_MAX_TABLE_BITS)) - 1;
+                let sec_idx =
+                    usize::from(entry & 0x0fff) + usize::from((v >> VP8L_MAX_TABLE_BITS) & mask);
+                let sec_entry = *secondary_table.get(sec_idx)?;
+                bits.consume((sec_entry & 0x0f) as u8)?;
+                Some(sec_entry >> 4)
+            }
+        }
+    }
+}
+
+/// Computes exact `image-webp` primary + secondary lookup-table capacity bytes for `code_lengths`
+/// without allocating or storing the tables.
+fn vp8l_huffman_tree_heap_bytes(code_lengths: &[u16]) -> Option<u64> {
+    let mut num_symbols = 0_usize;
+    let mut histogram = [0_usize; VP8L_MAX_CODE_LEN + 1];
+    for &length in code_lengths {
+        let len_idx = usize::from(length);
+        if len_idx > VP8L_MAX_CODE_LEN {
+            return None;
+        }
+        histogram[len_idx] += 1;
+        if length != 0 {
+            num_symbols += 1;
+        }
+    }
+    if num_symbols == 0 {
+        return None;
+    }
+    if num_symbols == 1 {
+        return Some(0);
+    }
+
+    let mut max_length = VP8L_MAX_CODE_LEN;
+    while max_length > 1 && histogram[max_length] == 0 {
+        max_length -= 1;
+    }
+    let mut codespace_used = 0_usize;
+    for &count in &histogram[1..=max_length] {
+        codespace_used = (codespace_used << 1) + count;
+    }
+    if codespace_used != (1_usize << max_length) {
+        return None;
+    }
+
+    let primary_bits = max_length.min(VP8L_MAX_TABLE_BITS);
+    let primary_len = 1_usize << primary_bits;
+    let primary_mask = (primary_len - 1) as u16;
+    let mut secondary_len = 0_usize;
+    let mut secondary_cap = 0_usize;
+    if max_length > primary_bits {
+        let mut codeword = 0_u16;
+        for (length, &count) in histogram.iter().enumerate().take(primary_bits + 1).skip(1) {
+            let table_end = 1_u16 << length;
+            for _ in 0..count {
+                codeword = vp8l_next_codeword(codeword, table_end);
+            }
+        }
+        let mut subtable_start = 0_usize;
+        let mut subtable_prefix = u16::MAX;
+        for (length, &count) in histogram
+            .iter()
+            .enumerate()
+            .take(max_length + 1)
+            .skip(primary_bits + 1)
+        {
+            let subtable_size = 1_usize << (length - primary_bits);
+            for _ in 0..count {
+                if codeword & primary_mask != subtable_prefix {
+                    subtable_prefix = codeword & primary_mask;
+                    subtable_start = secondary_len;
+                    secondary_len = subtable_start + subtable_size;
+                    if secondary_len > secondary_cap {
+                        secondary_cap = (secondary_cap * 2).max(secondary_len).max(4);
+                    }
+                }
+                codeword = vp8l_next_codeword(codeword, 1_u16 << length);
+            }
+            if length < max_length && codeword & primary_mask == subtable_prefix {
+                secondary_len += secondary_len - subtable_start;
+                if secondary_len > secondary_cap {
+                    secondary_cap = (secondary_cap * 2).max(secondary_len).max(4);
+                }
+            }
+        }
+        if secondary_len > 4096 {
+            return None;
+        }
+    }
+
+    Some(((primary_len + secondary_cap) * 2) as u64)
+}
+
+fn vp8l_read_code_lengths<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    num_symbols: u16,
+    out: &mut Vec<u16>,
+) -> Option<()> {
+    let mut cl_lengths = [0_u16; VP8L_CODE_LENGTH_CODES];
+    let num_cl = 4 + bits.read_u32(4)? as usize;
+    for slot in VP8L_CODE_LENGTH_ORDER.iter().take(num_cl) {
+        cl_lengths[*slot] = bits.read_u32(3)? as u16;
+    }
+    let table = Vp8lHuffmanTree::build_implicit(&cl_lengths)?;
+
+    let mut max_symbol = if bits.read_u32(1)? == 1 {
+        let length_nbits = (2 + 2 * bits.read_u32(3)?) as u8;
+        let max_minus_two = bits.read_u32(length_nbits)? as u16;
+        if num_symbols < 2 || max_minus_two > num_symbols - 2 {
+            return None;
+        }
+        2 + max_minus_two
+    } else {
+        num_symbols
     };
 
+    out.clear();
+    out.resize(usize::from(num_symbols), 0);
+    let mut prev_len = 8_u16;
+    let mut symbol = 0_u16;
+    while symbol < num_symbols {
+        if max_symbol == 0 {
+            break;
+        }
+        max_symbol -= 1;
+        bits.fill();
+        let code_len = table.read_symbol(bits)?;
+        if code_len < 16 {
+            out[usize::from(symbol)] = code_len;
+            symbol += 1;
+            if code_len != 0 {
+                prev_len = code_len;
+            }
+        } else {
+            let (extra_bits, offset, fill_val) = match code_len {
+                16 => (2_u8, 3_u16, prev_len),
+                17 => (3, 3, 0),
+                18 => (7, 11, 0),
+                _ => return None,
+            };
+            let repeat = bits.read_u32(extra_bits)? as u16 + offset;
+            if symbol.checked_add(repeat)? > num_symbols {
+                return None;
+            }
+            for _ in 0..repeat {
+                out[usize::from(symbol)] = fill_val;
+                symbol += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+fn vp8l_read_huffman_tree<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    alphabet_size: u16,
+    scratch_lengths: &mut Vec<u16>,
+) -> Option<Vp8lHuffmanTree> {
+    if bits.read_u32(1)? == 1 {
+        let num_symbols = bits.read_u32(1)? + 1;
+        let is_first_8bits = bits.read_u32(1)? as u8;
+        let zero_symbol = bits.read_u32(1 + 7 * is_first_8bits)? as u16;
+        if zero_symbol >= alphabet_size {
+            return None;
+        }
+        if num_symbols == 1 {
+            return Some(Vp8lHuffmanTree::Single(zero_symbol));
+        }
+        let one_symbol = bits.read_u32(8)? as u16;
+        if one_symbol >= alphabet_size {
+            return None;
+        }
+        Some(Vp8lHuffmanTree::build_two(zero_symbol, one_symbol))
+    } else {
+        vp8l_read_code_lengths(bits, alphabet_size, scratch_lengths)?;
+        Vp8lHuffmanTree::build_implicit(scratch_lengths)
+    }
+}
+
+fn vp8l_measure_huffman_tree<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    alphabet_size: u16,
+    scratch_lengths: &mut Vec<u16>,
+) -> Option<u64> {
+    if bits.read_u32(1)? == 1 {
+        let num_symbols = bits.read_u32(1)? + 1;
+        let is_first_8bits = bits.read_u32(1)? as u8;
+        let zero_symbol = bits.read_u32(1 + 7 * is_first_8bits)? as u16;
+        if zero_symbol >= alphabet_size {
+            return None;
+        }
+        if num_symbols == 1 {
+            return Some(0);
+        }
+        let one_symbol = bits.read_u32(8)? as u16;
+        if one_symbol >= alphabet_size {
+            return None;
+        }
+        Some(4)
+    } else {
+        vp8l_read_code_lengths(bits, alphabet_size, scratch_lengths)?;
+        vp8l_huffman_tree_heap_bytes(scratch_lengths)
+    }
+}
+
+fn vp8l_copy_distance<R: Read>(bits: &mut Vp8lBitReader<'_, R>, prefix_code: u16) -> Option<usize> {
+    if prefix_code < 4 {
+        return Some(usize::from(prefix_code + 1));
+    }
+    let extra_bits = ((prefix_code - 2) >> 1) as u8;
+    let offset = (2 + usize::from(prefix_code & 1)) << extra_bits;
+    let extra = bits.read_u32(extra_bits)? as usize;
+    Some(offset + extra + 1)
+}
+
+fn vp8l_plane_distance(width: u16, plane_code: usize) -> usize {
+    if plane_code > 120 {
+        plane_code - 120
+    } else {
+        let (xoff, yoff) = VP8L_DISTANCE_MAP[plane_code - 1];
+        let dist = i32::from(xoff) + i32::from(yoff) * i32::from(width);
+        dist.max(1) as usize
+    }
+}
+
+fn vp8l_cc_insert(cache: &mut [[u8; 4]], cc_bits: u8, color: [u8; 4]) {
+    let [r, g, b, a] = color;
+    let packed = (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    let idx = (0x1e35_a7bd_u32.wrapping_mul(packed)) >> (32 - u32::from(cc_bits));
+    cache[idx as usize] = color;
+}
+
+/// Reads VP8L color-cache bits (`0` = absent, `1..=11` = cache bit count), or `None` on bitstream error.
+fn vp8l_read_color_cache_bits<R: Read>(bits: &mut Vp8lBitReader<'_, R>) -> Option<u8> {
+    if bits.read_u32(1)? == 1 {
+        let val = bits.read_u32(4)? as u8;
+        if !(1..=11).contains(&val) {
+            return None;
+        }
+        Some(val)
+    } else {
+        Some(0)
+    }
+}
+
+fn vp8l_read_sub_group<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    cc_bits: u8,
+    scratch_lengths: &mut Vec<u16>,
+) -> Option<(Vec<Vp8lHuffmanTree>, u64)> {
+    let mut heap = 4_u64 * VP8L_HUFFMAN_GROUP_BYTES;
+    let mut trees = Vec::with_capacity(5);
+    for (j, &base_alpha) in VP8L_ALPHABET_SIZES.iter().enumerate() {
+        let alpha = if j == 0 && cc_bits > 0 {
+            base_alpha + (1_u16 << cc_bits)
+        } else {
+            base_alpha
+        };
+        let tree = vp8l_read_huffman_tree(bits, alpha, scratch_lengths)?;
+        heap = heap.saturating_add(tree.heap_bytes());
+        trees.push(tree);
+    }
+    Some((trees, heap))
+}
+
+/// Decodes a non-ARGB VP8L sub-image (`Predictor`, `Color`, `ColorIndexing`, or meta-Huffman
+/// entropy image) to advance the bitstream and optionally compute the maximum meta-Huffman group.
+/// Returns `(transient_scratch_bytes, max_meta_huff_code)` on success.
+fn vp8l_decode_sub_image<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    width: u16,
+    height: u16,
+    collect_max_meta: bool,
+    scratch_lengths: &mut Vec<u16>,
+) -> Option<(u64, u16)> {
+    let cc_bits = vp8l_read_color_cache_bits(bits)?;
+    let cc_bytes = if cc_bits > 0 {
+        (1_u64 << cc_bits) * 4
+    } else {
+        0
+    };
+    let mut color_cache = (cc_bits > 0).then(|| vec![[0_u8; 4]; 1_usize << cc_bits]);
+    let (trees, trees_heap) = vp8l_read_sub_group(bits, cc_bits, scratch_lengths)?;
+    let transient = cc_bytes.saturating_add(trees_heap);
+
+    let num_values = usize::from(width) * usize::from(height);
+    if trees[..4].iter().all(Vp8lHuffmanTree::is_single) {
+        let green = trees[0].read_symbol(bits)?;
+        if green < 256 {
+            let red = trees[1].read_symbol(bits)? as u8;
+            let _blue = trees[2].read_symbol(bits)?;
+            let _alpha = trees[3].read_symbol(bits)?;
+            let meta = if collect_max_meta && num_values > 0 {
+                (u16::from(red) << 8) | green
+            } else {
+                0
+            };
+            return Some((transient, meta));
+        }
+    }
+
+    let buf_bytes = num_values.checked_mul(4)?;
+    if buf_bytes as u64 > MAX_DECODE_BYTES {
+        return None;
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(buf_bytes).ok()?;
+    data.resize(buf_bytes, 0_u8);
+
+    let mut index = 0_usize;
+    let mut max_meta = 0_u16;
+    while index < num_values {
+        bits.fill();
+        let code = trees[0].read_symbol(bits)?;
+        if code < 256 {
+            let green = code as u8;
+            let red = trees[1].read_symbol(bits)? as u8;
+            let blue = trees[2].read_symbol(bits)? as u8;
+            if bits.nbits < 15 {
+                bits.fill();
+            }
+            let alpha = trees[3].read_symbol(bits)? as u8;
+            let pixel = [red, green, blue, alpha];
+            data[index * 4..index * 4 + 4].copy_from_slice(&pixel);
+            if collect_max_meta {
+                max_meta = max_meta.max((u16::from(red) << 8) | u16::from(green));
+            }
+            if let Some(cache) = color_cache.as_mut() {
+                vp8l_cc_insert(cache, cc_bits, pixel);
+            }
+            index += 1;
+        } else if code < 280 {
+            let length = vp8l_copy_distance(bits, code - 256)?;
+            if bits.nbits < 26 {
+                bits.fill();
+            }
+            let dist_sym = trees[4].read_symbol(bits)?;
+            let dist_code = vp8l_copy_distance(bits, dist_sym)?;
+            let back_dist = vp8l_plane_distance(width, dist_code);
+            if index < back_dist || num_values - index < length {
+                return None;
+            }
+            for step in 0..length {
+                let src = (index + step - back_dist) * 4;
+                let out_pos = (index + step) * 4;
+                let pixel = [data[src], data[src + 1], data[src + 2], data[src + 3]];
+                data[out_pos..out_pos + 4].copy_from_slice(&pixel);
+                if collect_max_meta {
+                    max_meta = max_meta.max((u16::from(pixel[0]) << 8) | u16::from(pixel[1]));
+                }
+                if back_dist != 1
+                    && let Some(cache) = color_cache.as_mut()
+                {
+                    vp8l_cc_insert(cache, cc_bits, pixel);
+                }
+            }
+            index += length;
+        } else {
+            let cache = color_cache.as_ref()?;
+            let pixel = *cache.get(usize::from(code - 280))?;
+            data[index * 4..index * 4 + 4].copy_from_slice(&pixel);
+            if collect_max_meta {
+                max_meta = max_meta.max((u16::from(pixel[0]) << 8) | u16::from(pixel[1]));
+            }
+            index += 1;
+        }
+    }
+
+    Some((transient, max_meta))
+}
+
+fn vp8l_walk_transforms<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    width: u16,
+    height: u16,
+    scratch_lengths: &mut Vec<u16>,
+) -> (u16, u64, u64, bool) {
     let mut xsize = width;
-    let mut transforms = 0_u64;
+    let mut transforms_bytes = 0_u64;
     let mut decode_peak = 0_u64;
-    let mut seen_predictor = false;
-    let mut seen_color = false;
-    let mut seen_color_indexing = false;
-    let mut stopped_mid_stream = false;
+    let mut seen = [false; 4];
 
     loop {
-        if remaining_bits < 1 {
-            stopped_mid_stream = true;
-            break;
+        let Some(has_transform) = bits.read_u32(1) else {
+            return (xsize, transforms_bytes, decode_peak, false);
+        };
+        if has_transform == 0 {
+            return (xsize, transforms_bytes, decode_peak, true);
         }
-        let has_transform = (bits & 1) == 1;
-        bits >>= 1;
-        remaining_bits -= 1;
+        let Some(kind) = bits.read_u32(2) else {
+            return (xsize, transforms_bytes, decode_peak, false);
+        };
+        let kind_idx = kind as usize;
+        if seen[kind_idx] {
+            return (xsize, transforms_bytes, decode_peak, false);
+        }
+        seen[kind_idx] = true;
 
-        if !has_transform {
-            decode_peak = vp8l_decode_peak_from_prefix(xsize, height, bits, remaining_bits);
-            break;
-        }
-        if remaining_bits < 2 {
-            stopped_mid_stream = true;
-            break;
-        }
-        let transform_type = bits & 0b11;
-        bits >>= 2;
-        remaining_bits -= 2;
-
-        match transform_type {
+        match kind {
             0 | 1 => {
-                let size_bits = if remaining_bits >= 3 {
-                    (bits & 0b111) + 2
-                } else {
-                    2
+                let Some(raw_bits) = bits.read_u32(3) else {
+                    return (xsize, transforms_bytes, decode_peak, false);
                 };
-                transforms =
-                    transforms.saturating_add(vp8l_block_table_bytes(xsize, height, size_bits));
-                if transform_type == 0 {
-                    seen_predictor = true;
-                } else {
-                    seen_color = true;
+                let size_bits = (raw_bits as u8) + 2;
+                let bx = vp8l_subsample(xsize, size_bits);
+                let by = vp8l_subsample(height, size_bits);
+                let table_bytes = u64::from(bx)
+                    .saturating_mul(u64::from(by))
+                    .saturating_mul(4);
+                transforms_bytes = transforms_bytes.saturating_add(table_bytes);
+                if transforms_bytes > MAX_DECODE_BYTES {
+                    return (xsize, transforms_bytes, decode_peak, false);
                 }
-                stopped_mid_stream = true;
-                break;
+                let Some((sub_peak, _)) =
+                    vp8l_decode_sub_image(bits, bx, by, false, scratch_lengths)
+                else {
+                    return (xsize, transforms_bytes, decode_peak, false);
+                };
+                decode_peak = decode_peak.max(sub_peak);
             }
             2 => {}
             3 => {
-                if remaining_bits >= 8 {
-                    let color_table_size = (bits & 0xff) + 1;
-                    transforms = transforms.saturating_add(u64::from(color_table_size) * 4);
-                    let shift = match color_table_size {
-                        0..=2 => 3_u32,
-                        3..=4 => 2,
-                        5..=16 => 1,
-                        _ => 0,
-                    };
-                    xsize = xsize.div_ceil(1_u32 << shift);
-                } else {
-                    transforms = transforms.saturating_add(VP8L_MAX_COLOR_INDEXING_BYTES);
-                }
-                seen_color_indexing = true;
-                stopped_mid_stream = true;
-                break;
+                let Some(raw_size) = bits.read_u32(8) else {
+                    return (xsize, transforms_bytes, decode_peak, false);
+                };
+                let color_table_size = (raw_size as u16) + 1;
+                transforms_bytes = transforms_bytes.saturating_add(u64::from(color_table_size) * 4);
+                let Some((sub_peak, _)) =
+                    vp8l_decode_sub_image(bits, color_table_size, 1, false, scratch_lengths)
+                else {
+                    return (xsize, transforms_bytes, decode_peak, false);
+                };
+                decode_peak = decode_peak.max(sub_peak);
+                let shift = match color_table_size {
+                    0..=2 => 3_u8,
+                    3..=4 => 2,
+                    5..=16 => 1,
+                    _ => 0,
+                };
+                xsize = vp8l_subsample(xsize, shift);
             }
             _ => unreachable!(),
         }
     }
+}
 
-    if stopped_mid_stream {
-        let max_block = vp8l_block_table_bytes(xsize, height, 2);
-        if !seen_predictor {
-            transforms = transforms.saturating_add(max_block);
+fn vp8l_measure_main_huffman<R: Read>(
+    bits: &mut Vp8lBitReader<'_, R>,
+    xsize: u16,
+    height: u16,
+    transforms_bytes: u64,
+    mut decode_peak: u64,
+    scratch_lengths: &mut Vec<u16>,
+) -> u64 {
+    let Some(cc_bits) = vp8l_read_color_cache_bits(bits) else {
+        return decode_peak;
+    };
+    let cc_bytes = if cc_bits > 0 {
+        (1_u64 << cc_bits) * 4
+    } else {
+        0
+    };
+    decode_peak = decode_peak.max(cc_bytes);
+
+    let (num_huff_groups, ent_u16_bytes) = match bits.read_u32(1) {
+        Some(1) => {
+            let Some(raw_hbits) = bits.read_u32(3) else {
+                return decode_peak;
+            };
+            let hbits = (raw_hbits as u8) + 2;
+            let hx = vp8l_subsample(xsize, hbits);
+            let hy = vp8l_subsample(height, hbits);
+            let blocks = u64::from(hx).saturating_mul(u64::from(hy));
+            let ent_rgba = blocks.saturating_mul(4);
+            let ent_u16 = blocks.saturating_mul(2);
+            // `read_huffman_codes` holds `data` (4*blocks) and `entropy_image` (2*blocks)
+            // simultaneously during `.collect::<Vec<u16>>()` (`mod.rs:295-304`).
+            decode_peak =
+                decode_peak.max(cc_bytes.saturating_add(ent_rgba).saturating_add(ent_u16));
+            if transforms_bytes.saturating_add(decode_peak) > MAX_DECODE_BYTES {
+                return decode_peak;
+            }
+            let Some((sub_peak, max_meta)) =
+                vp8l_decode_sub_image(bits, hx, hy, true, scratch_lengths)
+            else {
+                return decode_peak;
+            };
+            decode_peak =
+                decode_peak.max(cc_bytes.saturating_add(ent_rgba).saturating_add(sub_peak));
+            (u32::from(max_meta) + 1, ent_u16)
         }
-        if !seen_color {
-            transforms = transforms.saturating_add(max_block);
+        Some(0) => (1_u32, 0_u64),
+        _ => return decode_peak,
+    };
+
+    let retained_base = cc_bytes.saturating_add(ent_u16_bytes);
+    let mut vec_cap = 0_u64;
+    let mut huff_tables_bytes = 0_u64;
+    for group_idx in 0..u64::from(num_huff_groups) {
+        for (j, &base_alpha) in VP8L_ALPHABET_SIZES.iter().enumerate() {
+            let alpha = if j == 0 && cc_bits > 0 {
+                base_alpha + (1_u16 << cc_bits)
+            } else {
+                base_alpha
+            };
+            let Some(tree_bytes) = vp8l_measure_huffman_tree(bits, alpha, scratch_lengths) else {
+                let live = retained_base
+                    .saturating_add(vec_cap.saturating_mul(VP8L_HUFFMAN_GROUP_BYTES))
+                    .saturating_add(huff_tables_bytes);
+                return decode_peak.max(live);
+            };
+            huff_tables_bytes = huff_tables_bytes.saturating_add(tree_bytes);
         }
-        if !seen_color_indexing {
-            transforms = transforms.saturating_add(VP8L_MAX_COLOR_INDEXING_BYTES);
+        if group_idx == vec_cap {
+            let old_cap = vec_cap;
+            vec_cap = if vec_cap == 0 { 4 } else { vec_cap * 2 };
+            let realloc_live = retained_base
+                .saturating_add(
+                    old_cap
+                        .saturating_add(vec_cap)
+                        .saturating_mul(VP8L_HUFFMAN_GROUP_BYTES),
+                )
+                .saturating_add(huff_tables_bytes);
+            decode_peak = decode_peak.max(realloc_live);
         }
-        decode_peak =
-            VP8L_MAX_COLOR_CACHE_BYTES.saturating_add(vp8l_meta_huffman_peak(xsize, height, 2));
+        let live = retained_base
+            .saturating_add(vec_cap.saturating_mul(VP8L_HUFFMAN_GROUP_BYTES))
+            .saturating_add(huff_tables_bytes);
+        decode_peak = decode_peak.max(live);
+        if transforms_bytes.saturating_add(decode_peak) > MAX_DECODE_BYTES {
+            break;
+        }
+    }
+    decode_peak
+}
+
+/// Inspects a VP8L bitstream (still `VP8L` or compressed `ALPH`) through `read_transforms` and
+/// `read_huffman_codes`, returning exact `image-webp` retained transform bytes and transient peak
+/// bytes (including color cache, entropy image, and all retained Huffman groups/lookup tables).
+fn inspect_vp8l_chunk<R: Read + Seek>(
+    reader: &mut R,
+    span: WebpChunkSpan,
+    width: u32,
+    height: u32,
+) -> Vp8lScratch {
+    let fallback = Vp8lScratch {
+        transforms: VP8L_DECODER_OVERHEAD,
+        decode_peak: 0,
+    };
+    let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
+        return fallback;
+    };
+    if w16 == 0 || h16 == 0 || reader.seek(io::SeekFrom::Start(span.offset)).is_err() {
+        return fallback;
+    }
+
+    let mut bits = Vp8lBitReader::new(reader, span.len);
+    let mut scratch_lengths = Vec::new();
+    let (xsize, transforms_bytes, mut decode_peak, completed) =
+        vp8l_walk_transforms(&mut bits, w16, h16, &mut scratch_lengths);
+    if completed {
+        decode_peak = vp8l_measure_main_huffman(
+            &mut bits,
+            xsize,
+            h16,
+            transforms_bytes,
+            decode_peak,
+            &mut scratch_lengths,
+        );
     }
 
     Vp8lScratch {
-        transforms: VP8L_DECODER_OVERHEAD.saturating_add(transforms),
+        transforms: VP8L_DECODER_OVERHEAD.saturating_add(transforms_bytes),
         decode_peak,
     }
 }
@@ -949,11 +1641,83 @@ struct WebpChunkSummary {
     is_animated: bool,
     has_alpha: bool,
     bitstream: WebpBitstream,
-    vp8l_prefix: Option<(u32, u32)>,
-    alph_vp8l_prefix: Option<(u32, u32)>,
+    vp8l_chunk: Option<WebpChunkSpan>,
+    alph_vp8l_chunk: Option<WebpChunkSpan>,
     first_frame_dims: Option<(u32, u32)>,
     first_frame_bpp: u64,
+    first_frame_bitstream: WebpBitstream,
+    first_frame_vp8l_chunk: Option<WebpChunkSpan>,
+    first_frame_alph_chunk: Option<WebpChunkSpan>,
     exif_bytes: u64,
+}
+
+fn scan_anmf_first_frame<R: Read + Seek>(
+    reader: &mut R,
+    anmf_pos: u64,
+    anmf_size: u64,
+    summary: &mut WebpChunkSummary,
+) {
+    let mut fhdr = [0u8; 16];
+    if reader.read_exact(&mut fhdr).is_err() {
+        return;
+    }
+    let fw = u32::from_le_bytes([fhdr[6], fhdr[7], fhdr[8], 0]) + 1;
+    let fh = u32::from_le_bytes([fhdr[9], fhdr[10], fhdr[11], 0]) + 1;
+    summary.first_frame_dims = Some((fw, fh));
+
+    let end = anmf_pos.saturating_add(anmf_size);
+    let mut sub_pos = anmf_pos.saturating_add(16);
+    for _ in 0..2 {
+        if sub_pos.saturating_add(8) > end || reader.seek(io::SeekFrom::Start(sub_pos)).is_err() {
+            break;
+        }
+        let mut shdr = [0u8; 8];
+        if reader.read_exact(&mut shdr).is_err() {
+            break;
+        }
+        let fourcc = [shdr[0], shdr[1], shdr[2], shdr[3]];
+        let sub_size = u64::from(u32::from_le_bytes([shdr[4], shdr[5], shdr[6], shdr[7]]));
+        let body_pos = sub_pos.saturating_add(8);
+        match &fourcc {
+            b"VP8L" if sub_size >= 5 => {
+                summary.first_frame_bitstream = WebpBitstream::Lossless;
+                let mut lhdr = [0u8; 5];
+                if reader.read_exact(&mut lhdr).is_ok() && lhdr[0] == 0x2f {
+                    // `image-webp`'s `read_frame` always decodes animated `VP8L` frames directly
+                    // into an RGBA `Vec<u8>` (`decoder.rs:810`).
+                    summary.first_frame_bpp = 4;
+                    summary.first_frame_vp8l_chunk = Some(WebpChunkSpan {
+                        offset: body_pos.saturating_add(5),
+                        len: sub_size - 5,
+                    });
+                }
+            }
+            b"ALPH" => {
+                let compressed = sub_size >= 1
+                    && read_u8_opt(reader).is_some_and(|info| (info & 0b0000_0011) == 1);
+                if compressed && summary.first_frame_alph_chunk.is_none() {
+                    summary.first_frame_alph_chunk = Some(WebpChunkSpan {
+                        offset: body_pos.saturating_add(1),
+                        len: sub_size - 1,
+                    });
+                }
+                summary.first_frame_bitstream =
+                    summary.first_frame_bitstream.record_alph(compressed);
+                summary.first_frame_bpp = 4;
+            }
+            b"VP8 " => {
+                summary.first_frame_bitstream = summary.first_frame_bitstream.mark_lossy();
+                if !matches!(
+                    summary.first_frame_bitstream,
+                    WebpBitstream::Lossy { has_alph: true, .. }
+                ) {
+                    summary.first_frame_bpp = 3;
+                }
+            }
+            _ => {}
+        }
+        sub_pos = body_pos.saturating_add(sub_size.saturating_add(sub_size & 1));
+    }
 }
 
 fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<WebpChunkSummary> {
@@ -968,10 +1732,13 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
         is_animated: false,
         has_alpha: false,
         bitstream: WebpBitstream::Unknown,
-        vp8l_prefix: None,
-        alph_vp8l_prefix: None,
+        vp8l_chunk: None,
+        alph_vp8l_chunk: None,
         first_frame_dims: None,
         first_frame_bpp: 4,
+        first_frame_bitstream: WebpBitstream::Unknown,
+        first_frame_vp8l_chunk: None,
+        first_frame_alph_chunk: None,
         exif_bytes: 0,
     };
     let mut header = [0u8; 8];
@@ -997,13 +1764,7 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
                 }
             }
             b"ANMF" if size >= 24 && summary.first_frame_dims.is_none() => {
-                let mut hdr = [0u8; 24];
-                if reader.read_exact(&mut hdr).is_ok() {
-                    let fw = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], 0]) + 1;
-                    let fh = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], 0]) + 1;
-                    summary.first_frame_dims = Some((fw, fh));
-                    summary.first_frame_bpp = if &hdr[16..20] == b"VP8 " { 3 } else { 4 };
-                }
+                scan_anmf_first_frame(reader, pos, size, &mut summary);
             }
             b"VP8L" if size >= 5 => {
                 summary.bitstream = WebpBitstream::Lossless;
@@ -1017,8 +1778,11 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
                     if (bits & (1 << 28)) != 0 {
                         summary.has_alpha = true;
                     }
-                    if summary.vp8l_prefix.is_none() {
-                        summary.vp8l_prefix = read_le_u32_prefix(reader, size - 5);
+                    if summary.vp8l_chunk.is_none() {
+                        summary.vp8l_chunk = Some(WebpChunkSpan {
+                            offset: pos.saturating_add(5),
+                            len: size - 5,
+                        });
                     }
                 }
             }
@@ -1036,8 +1800,11 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
             b"ALPH" => {
                 let compressed =
                     size >= 1 && read_u8_opt(reader).is_some_and(|info| (info & 0b0000_0011) == 1);
-                if compressed && summary.alph_vp8l_prefix.is_none() {
-                    summary.alph_vp8l_prefix = read_le_u32_prefix(reader, size - 1);
+                if compressed && summary.alph_vp8l_chunk.is_none() {
+                    summary.alph_vp8l_chunk = Some(WebpChunkSpan {
+                        offset: pos.saturating_add(1),
+                        len: size - 1,
+                    });
                 }
                 summary.bitstream = summary.bitstream.record_alph(compressed);
                 summary.has_alpha = true;
@@ -1056,54 +1823,33 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
     Some(summary)
 }
 
-/// Estimates `image-webp`'s internal frame, canvas, and scratch buffers (and caps unbudgeted
-/// WebP EXIF metadata allocations before `WebPDecoder::orientation()`).
-fn inspect_webp_decode_scratch<R: Read + Seek>(
-    path: &Path,
+fn webp_bitstream_scratch<R: Read + Seek>(
     reader: &mut R,
-    file_len: u64,
-) -> anyhow::Result<u64> {
-    reader
-        .seek(io::SeekFrom::Start(0))
-        .with_context(|| format!("rewinding WebP {}", path.display()))?;
-    let summary = scan_webp_chunks(reader, file_len);
-    reader
-        .seek(io::SeekFrom::Start(0))
-        .with_context(|| format!("rewinding WebP {}", path.display()))?;
-
-    let Some(summary) = summary else {
-        return Ok(0);
-    };
-    if summary.exif_bytes > MAX_PNG_METADATA_BYTES {
-        bail!(
-            "image {} WebP EXIF metadata size {} bytes exceeds metadata limit of {MAX_PNG_METADATA_BYTES} bytes",
-            path.display(),
-            summary.exif_bytes
-        );
-    }
-
-    let canvas_pixels = u64::from(summary.canvas_w).saturating_mul(u64::from(summary.canvas_h));
-    if summary.is_animated {
-        // `image-webp` keeps the full RGBA canvas and the decoded first frame buffer live
-        // simultaneously alongside the caller's output buffer during `read_image`.
-        let canvas_rgba = canvas_pixels.saturating_mul(4);
-        let (fw, fh) = summary
-            .first_frame_dims
-            .unwrap_or((summary.canvas_w, summary.canvas_h));
-        let frame_pixels = u64::from(fw).saturating_mul(u64::from(fh));
-        return Ok(canvas_rgba.saturating_add(frame_pixels.saturating_mul(summary.first_frame_bpp)));
-    }
-    match summary.bitstream {
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    bitstream: WebpBitstream,
+    vp8l_chunk: Option<WebpChunkSpan>,
+    alph_vp8l_chunk: Option<WebpChunkSpan>,
+) -> u64 {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    match bitstream {
         WebpBitstream::Lossless => {
-            let vp8l = vp8l_scratch(summary.canvas_w, summary.canvas_h, summary.vp8l_prefix);
-            let rgb_temp = if summary.has_alpha {
+            let vp8l = vp8l_chunk.map_or(
+                Vp8lScratch {
+                    transforms: VP8L_DECODER_OVERHEAD,
+                    decode_peak: 0,
+                },
+                |span| inspect_vp8l_chunk(reader, span, width, height),
+            );
+            let rgb_temp = if has_alpha {
                 0
             } else {
-                canvas_pixels.saturating_mul(4)
+                pixels.saturating_mul(4)
             };
-            Ok(rgb_temp
+            rgb_temp
                 .saturating_add(vp8l.transforms)
-                .saturating_add(vp8l.decode_peak))
+                .saturating_add(vp8l.decode_peak)
         }
         WebpBitstream::Lossy {
             has_alph,
@@ -1115,29 +1861,107 @@ fn inspect_webp_decode_scratch<R: Read + Seek>(
             // compression method 1 (lossless) is used, it keeps a 4x RGBA temp buffer and
             // `LosslessDecoder::transforms` live alongside both `decode_frame`'s transient
             // Huffman/color-cache buffers and (afterwards) the 1x green alpha plane (`extended.rs:285-296`).
-            let mb_w = u64::from(summary.canvas_w.div_ceil(16));
-            let mb_h = u64::from(summary.canvas_h.div_ceil(16));
+            let mb_w = u64::from(width.div_ceil(16));
+            let mb_h = u64::from(height.div_ceil(16));
             let yuv_planes = mb_w.saturating_mul(mb_h).saturating_mul(384);
-            let lossy_borders = u64::from(summary.canvas_w)
+            let lossy_borders = u64::from(width)
                 .saturating_add(mb_w.saturating_mul(48))
                 .saturating_add(8 * 1024);
             let yuv_bytes = yuv_planes.saturating_add(lossy_borders);
             let alph_bytes = if !has_alph {
                 0
             } else if alph_compressed {
-                let vp8l =
-                    vp8l_scratch(summary.canvas_w, summary.canvas_h, summary.alph_vp8l_prefix);
-                canvas_pixels
+                let vp8l = alph_vp8l_chunk.map_or(
+                    Vp8lScratch {
+                        transforms: VP8L_DECODER_OVERHEAD,
+                        decode_peak: 0,
+                    },
+                    |span| inspect_vp8l_chunk(reader, span, width, height),
+                );
+                pixels
                     .saturating_mul(4)
                     .saturating_add(vp8l.transforms)
-                    .saturating_add(canvas_pixels.max(vp8l.decode_peak))
+                    .saturating_add(pixels.max(vp8l.decode_peak))
             } else {
-                canvas_pixels
+                pixels
             };
-            Ok(yuv_bytes.saturating_add(alph_bytes))
+            yuv_bytes.saturating_add(alph_bytes)
         }
-        WebpBitstream::Unknown => Ok(0),
+        WebpBitstream::Unknown => 0,
     }
+}
+
+/// Estimates `image-webp`'s internal frame, canvas, and scratch buffers (and caps unbudgeted
+/// WebP EXIF metadata allocations before `WebPDecoder::orientation()`).
+fn inspect_webp_decode_scratch<R: Read + Seek>(
+    path: &Path,
+    reader: &mut R,
+    file_len: u64,
+) -> anyhow::Result<u64> {
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding WebP {}", path.display()))?;
+    let summary = scan_webp_chunks(reader, file_len);
+
+    let Some(summary) = summary else {
+        reader
+            .seek(io::SeekFrom::Start(0))
+            .with_context(|| format!("rewinding WebP {}", path.display()))?;
+        return Ok(0);
+    };
+    if summary.exif_bytes > MAX_PNG_METADATA_BYTES {
+        bail!(
+            "image {} WebP EXIF metadata size {} bytes exceeds metadata limit of {MAX_PNG_METADATA_BYTES} bytes",
+            path.display(),
+            summary.exif_bytes
+        );
+    }
+
+    let canvas_pixels = u64::from(summary.canvas_w).saturating_mul(u64::from(summary.canvas_h));
+    let scratch = if summary.is_animated {
+        // `image-webp` keeps the full RGBA canvas and the decoded first frame buffer live
+        // simultaneously alongside the caller's output buffer during `read_image`.
+        let canvas_rgba = canvas_pixels.saturating_mul(4);
+        let (fw, fh) = summary
+            .first_frame_dims
+            .unwrap_or((summary.canvas_w, summary.canvas_h));
+        let frame_pixels = u64::from(fw).saturating_mul(u64::from(fh));
+        let frame_buf = frame_pixels.saturating_mul(summary.first_frame_bpp);
+        let frame_scratch =
+            if canvas_pixels <= MAX_DECODE_PIXELS && frame_pixels <= MAX_DECODE_PIXELS {
+                webp_bitstream_scratch(
+                    reader,
+                    fw,
+                    fh,
+                    summary.first_frame_bpp == 4,
+                    summary.first_frame_bitstream,
+                    summary.first_frame_vp8l_chunk,
+                    summary.first_frame_alph_chunk,
+                )
+            } else {
+                0
+            };
+        canvas_rgba
+            .saturating_add(frame_buf)
+            .saturating_add(frame_scratch)
+    } else if canvas_pixels <= MAX_DECODE_PIXELS {
+        webp_bitstream_scratch(
+            reader,
+            summary.canvas_w,
+            summary.canvas_h,
+            summary.has_alpha,
+            summary.bitstream,
+            summary.vp8l_chunk,
+            summary.alph_vp8l_chunk,
+        )
+    } else {
+        0
+    };
+
+    reader
+        .seek(io::SeekFrom::Start(0))
+        .with_context(|| format!("rewinding WebP {}", path.display()))?;
+    Ok(scratch)
 }
 
 fn validate_decode_budget(
@@ -3067,9 +3891,86 @@ mod tests {
         .unwrap();
     }
 
+    struct TestBitWriter {
+        bytes: Vec<u8>,
+        acc: u64,
+        nbits: u8,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                acc: 0,
+                nbits: 0,
+            }
+        }
+
+        fn push(&mut self, value: u32, count: u8) {
+            self.acc |= u64::from(value) << self.nbits;
+            self.nbits += count;
+            while self.nbits >= 8 {
+                self.bytes.push((self.acc & 0xff) as u8);
+                self.acc >>= 8;
+                self.nbits -= 8;
+            }
+        }
+
+        fn push_single_tree(&mut self, sym: u16) {
+            self.push(1, 1); // simple
+            self.push(0, 1); // 1 symbol
+            if sym <= 1 {
+                self.push(0, 1);
+                self.push(u32::from(sym), 1);
+            } else {
+                self.push(1, 1);
+                self.push(u32::from(sym), 8);
+            }
+        }
+
+        /// Writes a normal Huffman tree assigning length 8 to symbols `0..256` (256-entry primary table).
+        fn push_flat_8bit_tree(&mut self) {
+            self.push(0, 1); // normal
+            // num_code_lengths = 4 + 15 = 19, giving code length 1 to symbol 8 and symbol 16.
+            self.push(15, 4);
+            for &sym in &VP8L_CODE_LENGTH_ORDER {
+                let len = u32::from(sym == 8 || sym == 16);
+                self.push(len, 3);
+            }
+            self.push(1, 1); // use_max_symbol = 1 (stop after 44 tokens = 256 symbols)
+            self.push(2, 3); // length_nbits = 2 + 2*2 = 6
+            self.push(42, 6); // max_minus_two = 42 -> max_symbol = 44 tokens
+            // Symbol 8 has code 0 (1 bit), symbol 16 (repeat prev 3..=6) has code 1 (1 bit).
+            // Emit 1 explicit 8, then 42 * 6 = 252 repeats, then 3 repeats = 256 symbols total.
+            self.push(0, 1); // sym 8 -> len[0] = 8
+            for _ in 0..42 {
+                self.push(1, 1); // sym 16
+                self.push(3, 2); // repeat 6
+            }
+            self.push(1, 1); // sym 16
+            self.push(0, 2); // repeat 3 -> 1 + 252 + 3 = 256
+        }
+
+        fn push_constant_subimage(&mut self, red: u8, green: u8) {
+            self.push(0, 1); // no color cache
+            self.push_single_tree(u16::from(green));
+            self.push_single_tree(u16::from(red));
+            self.push_single_tree(0);
+            self.push_single_tree(0);
+            self.push_single_tree(0);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.nbits > 0 {
+                self.bytes.push((self.acc & 0xff) as u8);
+            }
+            self.bytes
+        }
+    }
+
     #[test]
     fn inspect_webp_decode_scratch_accounts_for_macroblock_yuv_and_vp8l_transforms() {
-        // Near-boundary macroblock padding checks with a zero-transform ALPH prefix:
+        // Near-boundary macroblock padding checks with a zero-transform ALPH stream:
         // 3201x15973 (unaligned), 7168x7133, and 7008x7296 exceed 512 MiB while 7200x7100 passes.
         for (w, h, should_pass) in [
             (3_201_u32, 15_973_u32, false),
@@ -3096,11 +3997,29 @@ mod tests {
             assert_eq!(res.is_ok(), should_pass, "{w}x{h}: {res:?}");
         }
 
-        // Predictor(64x64) adds both its own table (110*114*4) and worst-case unseen Color(4x4) + ColorIndexing.
-        let predictor_64_prefix = 0b0010_0001_u8; // bit 0 = 1, bits 1..2 = 0 (Predictor), bits 3..5 = 4 (size_bits=6)
-        let solid = build_lossy_webp_with_alph_bytes(7_008, 7_296, &[0x01, 0x00, 0x00]);
-        let radial =
-            build_lossy_webp_with_alph_bytes(7_008, 7_296, &[0x01, predictor_64_prefix, 0x00]);
+        // Complete Predictor(64x64) transform adds exactly its own table (110*114*4) without false unseen transforms.
+        let mut solid_bw = TestBitWriter::new();
+        solid_bw.push(0, 1); // no transforms
+        solid_bw.push(0, 1); // no color cache
+        solid_bw.push(0, 1); // no meta-huffman
+        solid_bw.push_constant_subimage(0, 0);
+        let mut solid_alph = vec![0x01];
+        solid_alph.extend_from_slice(&solid_bw.finish());
+
+        let mut pred_bw = TestBitWriter::new();
+        pred_bw.push(1, 1); // has_transform
+        pred_bw.push(0, 2); // Predictor
+        pred_bw.push(4, 3); // size_bits = 6 (64x64)
+        pred_bw.push_constant_subimage(0, 0);
+        pred_bw.push(0, 1); // end of transforms
+        pred_bw.push(0, 1); // no color cache
+        pred_bw.push(0, 1); // no meta-huffman
+        pred_bw.push_constant_subimage(0, 0);
+        let mut pred_alph = vec![0x01];
+        pred_alph.extend_from_slice(&pred_bw.finish());
+
+        let solid = build_lossy_webp_with_alph_bytes(7_008, 7_296, &solid_alph);
+        let radial = build_lossy_webp_with_alph_bytes(7_008, 7_296, &pred_alph);
         let solid_s = inspect_webp_decode_scratch(
             Path::new("solid.webp"),
             &mut io::Cursor::new(&solid),
@@ -3113,111 +4032,204 @@ mod tests {
             radial.len() as u64,
         )
         .unwrap();
-        let unseen_color_4x4 = (7_008_u64 / 4) * (7_296_u64 / 4) * 4;
-        assert_eq!(radial_s - solid_s, 110 * 114 * 4 + unseen_color_4x4 + 1024);
+        assert_eq!(radial_s - solid_s, 110 * 114 * 4);
     }
 
     #[test]
     fn inspect_webp_decode_scratch_bounds_chained_vp8l_transforms_and_meta_huffman() {
-        // Predictor(128) prefix: bit 0 = 1, type = 0, size_bits - 2 = 5 -> 0b0010_1001 = 0x29.
-        // At 7200x7100, a chained Color(4x4) table pushes heap peak to ~549.6 MB (> 512 MiB),
-        // so the conservative bound must reject 7200x7100 while admitting an in-budget 7000x7000.
-        let pred_128 = build_lossy_webp_with_alph_bytes(7_200, 7_100, &[0x01, 0x29, 0x00]);
-        let pred_128_scratch = inspect_webp_decode_scratch(
-            Path::new("predictor-128-color-4.webp"),
-            &mut io::Cursor::new(&pred_128),
-            pred_128.len() as u64,
-        )
-        .unwrap();
-        let pred_128_total = 7_200_u64 * 7_100 * 4 + pred_128_scratch;
-        assert!(pred_128_total > 549_605_186, "total={pred_128_total}");
-        assert!(
-            validate_decode_budget(
-                Path::new("predictor-128-color-4.webp"),
+        // 1. Chained Predictor(128) + Color(4) at 7200x7100 exceeds 512 MiB, while Predictor(128)
+        //    alone and ColorIndexing(1) alone stay within 512 MiB (no false unseen-transform penalty).
+        let build_alph = |transforms: &[(u32, u32)]| -> Vec<u8> {
+            let mut bw = TestBitWriter::new();
+            for &(kind, param) in transforms {
+                bw.push(1, 1);
+                bw.push(kind, 2);
+                match kind {
+                    0 | 1 => {
+                        bw.push(param, 3); // size_bits - 2
+                        bw.push_constant_subimage(0, 0);
+                    }
+                    3 => {
+                        bw.push(param, 8); // color_table_size - 1
+                        bw.push_constant_subimage(0, 0);
+                    }
+                    _ => {}
+                }
+            }
+            bw.push(0, 1); // end of transforms
+            bw.push(0, 1); // no color cache
+            bw.push(0, 1); // no meta-huffman
+            for _ in 0..5 {
+                bw.push_single_tree(0);
+            }
+            let mut out = vec![0x01];
+            out.extend_from_slice(&bw.finish());
+            out
+        };
+
+        let pred_only = build_lossy_webp_with_alph_bytes(7_200, 7_100, &build_alph(&[(0, 5)]));
+        let pred_color32 =
+            build_lossy_webp_with_alph_bytes(7_200, 7_100, &build_alph(&[(0, 5), (1, 3)]));
+        let pred_color4 =
+            build_lossy_webp_with_alph_bytes(7_200, 7_100, &build_alph(&[(0, 5), (1, 0)]));
+        let ci_only = build_lossy_webp_with_alph_bytes(7_200, 7_100, &build_alph(&[(3, 0)]));
+
+        for (name, data, expect_ok) in [
+            ("predictor-128.webp", &pred_only, true),
+            ("predictor-128-color-32.webp", &pred_color32, false),
+            ("predictor-128-color-4.webp", &pred_color4, false),
+            ("constant-7200x7100.webp", &ci_only, true),
+        ] {
+            let scratch = inspect_webp_decode_scratch(
+                Path::new(name),
+                &mut io::Cursor::new(data),
+                data.len() as u64,
+            )
+            .unwrap();
+            let res = validate_decode_budget(
+                Path::new(name),
                 7_200,
                 7_100,
                 7_200 * 7_100 * 4,
                 Orientation::NoTransforms,
                 0,
-                pred_128_scratch,
-            )
-            .is_err()
-        );
+                scratch,
+            );
+            assert_eq!(
+                res.is_ok(),
+                expect_ok,
+                "{name}: scratch={scratch} res={res:?}"
+            );
+        }
+    }
 
-        let in_budget = build_lossy_webp_with_alph_bytes(7_000, 7_000, &[0x01, 0x29, 0x00]);
-        let in_budget_scratch = inspect_webp_decode_scratch(
-            Path::new("predictor-128-7000.webp"),
-            &mut io::Cursor::new(&in_budget),
-            in_budget.len() as u64,
+    #[test]
+    fn inspect_webp_decode_scratch_bounds_vp8l_meta_huffman_groups_and_tables() {
+        // 1. Still 8000x8000 RGB VP8L with 1 Huffman group fits (~449.5 MB), while 65,536 groups
+        //    with three 256-entry primary tables exceed 512 MiB (~567.5 MB) and are rejected.
+        let build_still_vp8l = |w: u32, h: u32, groups: u32| -> Vec<u8> {
+            let mut bw = TestBitWriter::new();
+            bw.push(0, 1); // no transforms
+            bw.push(0, 1); // no color cache
+            bw.push(1, 1); // use_meta = 1
+            bw.push(2, 3); // hbits = 4 (16x16 blocks)
+            let max_code = (groups - 1) as u16;
+            bw.push_constant_subimage((max_code >> 8) as u8, (max_code & 0xff) as u8);
+            for _ in 0..groups {
+                bw.push_flat_8bit_tree(); // GREEN (512 B)
+                bw.push_flat_8bit_tree(); // RED (512 B)
+                bw.push_flat_8bit_tree(); // BLUE (512 B)
+                bw.push_single_tree(255); // ALPHA (0 B)
+                bw.push_single_tree(0); // DIST (0 B)
+            }
+            let dims = (w - 1) | ((h - 1) << 14); // RGB (alpha_used = 0)
+            let mut payload = vec![0x2f];
+            payload.extend_from_slice(&dims.to_le_bytes());
+            payload.extend_from_slice(&bw.finish());
+            let mut chunks = Vec::new();
+            push_riff_chunk(&mut chunks, *b"VP8L", &payload);
+            wrap_webp(&chunks)
+        };
+
+        let one_group = build_still_vp8l(8_000, 8_000, 1);
+        let one_scratch = inspect_webp_decode_scratch(
+            Path::new("chart-8000-1.webp"),
+            &mut io::Cursor::new(&one_group),
+            one_group.len() as u64,
         )
         .unwrap();
         validate_decode_budget(
-            Path::new("predictor-128-7000.webp"),
-            7_000,
-            7_000,
-            7_000 * 7_000 * 4,
+            Path::new("chart-8000-1.webp"),
+            8_000,
+            8_000,
+            8_000 * 8_000 * 3,
             Orientation::NoTransforms,
             0,
-            in_budget_scratch,
+            one_scratch,
         )
         .unwrap();
 
-        // ColorIndexing(1) shrinks xsize by 8x and conservatively bounds unseen Predictor+Color:
-        // rejects 7200x7100 while passing an in-budget 7104x7000 control.
-        let ci_tight = build_lossy_webp_with_alph_bytes(7_200, 7_100, &[0x01, 0x07, 0x00]);
-        let ci_tight_s = inspect_webp_decode_scratch(
-            Path::new("ci-7200x7100.webp"),
-            &mut io::Cursor::new(&ci_tight),
-            ci_tight.len() as u64,
+        let many_groups = build_still_vp8l(8_000, 8_000, 65_536);
+        let many_scratch = inspect_webp_decode_scratch(
+            Path::new("chart-8000-65536.webp"),
+            &mut io::Cursor::new(&many_groups),
+            many_groups.len() as u64,
         )
         .unwrap();
+        let many_total = 8_000_u64 * 8_000 * 3 + many_scratch;
+        assert!(many_total > 567_000_000, "many_total={many_total}");
         assert!(
             validate_decode_budget(
-                Path::new("ci-7200x7100.webp"),
-                7_200,
-                7_100,
-                7_200 * 7_100 * 4,
+                Path::new("chart-8000-65536.webp"),
+                8_000,
+                8_000,
+                8_000 * 8_000 * 3,
                 Orientation::NoTransforms,
                 0,
-                ci_tight_s,
+                many_scratch,
             )
             .is_err()
         );
-        let ci_ok = build_lossy_webp_with_alph_bytes(7_104, 7_000, &[0x01, 0x07, 0x00]);
-        let ci_ok_s = inspect_webp_decode_scratch(
-            Path::new("ci-7104x7000.webp"),
-            &mut io::Cursor::new(&ci_ok),
-            ci_ok.len() as u64,
-        )
-        .unwrap();
-        validate_decode_budget(
-            Path::new("ci-7104x7000.webp"),
-            7_104,
-            7_000,
-            7_104 * 7_000 * 4,
-            Orientation::NoTransforms,
-            0,
-            ci_ok_s,
-        )
-        .unwrap();
+    }
 
-        // Still VP8L with 0 transforms, 0 color cache, and 4x4 meta-Huffman (`0b0000_0100`):
-        // charges `6 * ceil(w/4) * ceil(h/4)` on top of fixed decoder overhead.
-        let mut meta_chunks = Vec::new();
-        let dims = 0x1f3f_u32 | (0x1f3f_u32 << 14) | (1_u32 << 28); // 8000x8000 RGBA
-        let mut vp8l_meta = [0u8; 6];
-        vp8l_meta[0] = 0x2f;
-        vp8l_meta[1..5].copy_from_slice(&dims.to_le_bytes());
-        vp8l_meta[5] = 0b0000_0100; // has_transform=0, use_cc=0, use_meta=1, hbits_raw=0 (4x4)
-        push_riff_chunk(&mut meta_chunks, *b"VP8L", &vp8l_meta);
-        let meta_webp = wrap_webp(&meta_chunks);
-        let meta_scratch = inspect_webp_decode_scratch(
-            Path::new("vp8l-meta-8000.webp"),
-            &mut io::Cursor::new(&meta_webp),
-            meta_webp.len() as u64,
+    #[test]
+    fn inspect_webp_decode_scratch_bounds_alph_meta_huffman_and_secondary_tables() {
+        // 3. Compressed ALPH with chained Predictor + Color + 4,096 Huffman groups beats the
+        //    1x green-plane floor by > 6 MiB and tracks group + lookup-table growth accurately.
+        let build_alph_groups = |groups: u32| -> Vec<u8> {
+            let mut bw = TestBitWriter::new();
+            bw.push(1, 1);
+            bw.push(0, 2); // Predictor
+            bw.push(2, 3); // size_bits = 4
+            bw.push_constant_subimage(0, 0);
+            bw.push(1, 1);
+            bw.push(1, 2); // Color
+            bw.push(2, 3); // size_bits = 4
+            bw.push_constant_subimage(0, 0);
+            bw.push(0, 1); // end of transforms
+            bw.push(0, 1); // no color cache
+            bw.push(1, 1); // use_meta = 1
+            bw.push(2, 3); // hbits = 4
+            let max_code = (groups - 1) as u16;
+            bw.push_constant_subimage((max_code >> 8) as u8, (max_code & 0xff) as u8);
+            for _ in 0..groups {
+                bw.push_flat_8bit_tree();
+                bw.push_flat_8bit_tree();
+                bw.push_flat_8bit_tree();
+                bw.push_single_tree(255);
+                bw.push_single_tree(0);
+            }
+            let mut alph = vec![0x01];
+            alph.extend_from_slice(&bw.finish());
+            build_lossy_webp_with_alph_bytes(1_024, 1_024, &alph)
+        };
+        let alph_1 = build_alph_groups(1);
+        let alph_4096 = build_alph_groups(4_096);
+        let s1 = inspect_webp_decode_scratch(
+            Path::new("alpha-chain-1.webp"),
+            &mut io::Cursor::new(&alph_1),
+            alph_1.len() as u64,
         )
         .unwrap();
-        assert_eq!(meta_scratch, 16 * 1024 + 2_000 * 2_000 * 6);
+        let s4096 = inspect_webp_decode_scratch(
+            Path::new("alpha-chain-4096.webp"),
+            &mut io::Cursor::new(&alph_4096),
+            alph_4096.len() as u64,
+        )
+        .unwrap();
+        assert!(s4096 > s1 + 6_000_000, "s1={s1} s4096={s4096}");
+
+        // 4. Secondary lookup tables (code lengths > 10 up to 15) are counted identically to
+        //    `image-webp`'s `HuffmanTree::build_implicit`.
+        let mut long_lengths = vec![0_u16; 256];
+        for (idx, slot) in long_lengths.iter_mut().take(15).enumerate() {
+            *slot = (idx + 1) as u16;
+        }
+        long_lengths[15] = 15; // 1/2 + 1/4 + ... + 1/32768 + 1/32768 = 1.0
+        let built = Vp8lHuffmanTree::build_implicit(&long_lengths).unwrap();
+        let measured = vp8l_huffman_tree_heap_bytes(&long_lengths).unwrap();
+        assert_eq!(measured, built.heap_bytes());
+        assert!(measured > (1 << VP8L_MAX_TABLE_BITS) * 2);
     }
 
     #[test]
