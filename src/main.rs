@@ -209,6 +209,8 @@ struct PngMetadataBudget {
 struct PngChunkSummary {
     ihdr_width: Option<u32>,
     max_chunk_len: u64,
+    palette_bytes: u64,
+    trns_bytes: u64,
     exif_bytes: u64,
     text_raw_bytes: u64,
     text_utf8_extra: u64,
@@ -225,6 +227,8 @@ fn scan_png_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<PngC
     let mut summary = PngChunkSummary {
         ihdr_width: None,
         max_chunk_len: 0,
+        palette_bytes: 0,
+        trns_bytes: 0,
         exif_bytes: 0,
         text_raw_bytes: 0,
         text_utf8_extra: 0,
@@ -253,6 +257,18 @@ fn scan_png_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<PngC
                 if reader.read_exact(&mut w_bytes).is_ok() {
                     summary.ihdr_width = Some(u32::from_be_bytes(w_bytes).min(MAX_DECODE_SIDE));
                 }
+            }
+            b"PLTE" if (3..=768).contains(&len) => {
+                // `png` buffers valid `PLTE` chunks (3..=768 bytes) in `raw_bytes` (growing it
+                // up to 1024 bytes) and retains a cloned `info.palette` copy.
+                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
+                summary.palette_bytes = summary.palette_bytes.max(len_u64);
+            }
+            b"tRNS" if (1..=256).contains(&len) => {
+                // `png` buffers valid `tRNS` chunks (1..=256 bytes) in `raw_bytes` (growing it
+                // up to 256 bytes) and retains a cloned `info.trns` copy.
+                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
+                summary.trns_bytes = summary.trns_bytes.max(len_u64);
             }
             b"eXIf" => {
                 summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
@@ -330,10 +346,13 @@ fn inspect_png_metadata<R: Read + Seek>(
         .saturating_add(iccp_retained_upper)
         .saturating_add(scanline_headroom);
     // Upper bound on all memory retained by `PngDecoder`: `png::Limits::bytes` charges plus
-    // uncharged initial chunk buffer, Latin-1 -> UTF-8 expansion, and `info.exif_metadata`.
+    // uncharged initial chunk buffer, Latin-1 -> UTF-8 expansion, `info.palette`, `info.trns`,
+    // and `info.exif_metadata`.
     let retained_bytes = PNG_CHUNK_BUFFER_INIT
         .saturating_add(decoder_alloc_limit)
         .saturating_add(summary.text_utf8_extra)
+        .saturating_add(summary.palette_bytes)
+        .saturating_add(summary.trns_bytes)
         .saturating_add(summary.exif_bytes);
     // `PngDecoder::orientation()` clones `info.exif_metadata` while `raw_bytes` and
     // `info.exif_metadata` are live.
@@ -1805,6 +1824,129 @@ mod tests {
         let icc_budget = inspect_png_metadata(&icc_png, &mut f, icc_len).unwrap();
         assert!(icc_budget.decoder_alloc_limit < 17 * 1024 * 1024);
         assert!(icc_budget.decoder_alloc_limit >= MAX_PNG_ICCP_BYTES + 24 * 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len() + 16);
+        out.extend_from_slice(&[0x78, 0x01]);
+        let mut chunks = raw.chunks(65_535).peekable();
+        if chunks.peek().is_none() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        } else {
+            while let Some(chunk) = chunks.next() {
+                let is_final = u8::from(chunks.peek().is_none());
+                let len = chunk.len() as u16;
+                out.push(is_final);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(!len).to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        out
+    }
+
+    fn build_indexed_png(
+        width: u32,
+        height: u32,
+        palette: &[u8],
+        trns: Option<&[u8]>,
+        index_value: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::from(PNG_SIGNATURE);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 3, 0, 0, 0]);
+        write_png_chunk(&mut out, *b"IHDR", &ihdr);
+        write_png_chunk(&mut out, *b"PLTE", palette);
+        if let Some(trns_bytes) = trns {
+            write_png_chunk(&mut out, *b"tRNS", trns_bytes);
+        }
+        let mut raw_rows = Vec::with_capacity((width as usize + 1) * height as usize);
+        for _ in 0..height {
+            raw_rows.push(0); // filter type None
+            raw_rows.resize(raw_rows.len() + width as usize, index_value);
+        }
+        write_png_chunk(&mut out, *b"IDAT", &zlib_stored(&raw_rows));
+        write_png_chunk(&mut out, *b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn open_image_oriented_decodes_narrow_indexed_png_with_plte_and_trns() {
+        let dir = std::env::temp_dir().join(format!("waraqa-png-palette-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut palette = Vec::with_capacity(256 * 3);
+        for i in 0..=255u8 {
+            palette.extend_from_slice(&[i, 255 - i, i / 2]);
+        }
+        let trns: Vec<u8> = (0..=255u8).collect();
+
+        for width in [16u32, 64u32] {
+            let opaque_path = dir.join(format!("palette-{width}.png"));
+            let opaque_bytes = build_indexed_png(width, 16, &palette, None, 42);
+            fs::write(&opaque_path, &opaque_bytes).unwrap();
+            let budget = inspect_png_metadata(
+                &opaque_path,
+                &mut io::Cursor::new(&opaque_bytes),
+                opaque_bytes.len() as u64,
+            )
+            .unwrap();
+            // 768-byte PLTE grows `raw_bytes` from 128 -> 1024 (+896 charged) and retains 768 bytes.
+            let expected_limit = 896 + u64::from(width) * 8 + 64;
+            assert_eq!(budget.decoder_alloc_limit, expected_limit);
+            assert_eq!(budget.retained_bytes, 128 + expected_limit + 768);
+            let decoded = open_image_oriented(&opaque_path).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (width, 16));
+            assert_eq!(decoded.color(), image::ColorType::Rgb8);
+            assert_eq!(decoded.as_rgb8().unwrap().get_pixel(0, 0).0, [42, 213, 21]);
+
+            let alpha_path = dir.join(format!("palette-a-{width}.png"));
+            let alpha_bytes = build_indexed_png(width, 16, &palette, Some(&trns), 42);
+            fs::write(&alpha_path, &alpha_bytes).unwrap();
+            let alpha_budget = inspect_png_metadata(
+                &alpha_path,
+                &mut io::Cursor::new(&alpha_bytes),
+                alpha_bytes.len() as u64,
+            )
+            .unwrap();
+            assert_eq!(alpha_budget.decoder_alloc_limit, expected_limit);
+            assert_eq!(
+                alpha_budget.retained_bytes,
+                128 + expected_limit + 768 + 256
+            );
+            let decoded_alpha = open_image_oriented(&alpha_path).unwrap();
+            assert_eq!((decoded_alpha.width(), decoded_alpha.height()), (width, 16));
+            assert_eq!(decoded_alpha.color(), image::ColorType::Rgba8);
+            assert_eq!(
+                decoded_alpha.as_rgba8().unwrap().get_pixel(0, 0).0,
+                [42, 213, 21, 42]
+            );
+        }
+
+        // A small 3-byte PLTE paired with a 256-byte tRNS still reserves tRNS buffer growth (+128).
+        let trns_grow_bytes = build_indexed_png(16, 4, &[10, 20, 30], Some(&trns), 0);
+        let trns_grow_budget = inspect_png_metadata(
+            Path::new("trns-grow.png"),
+            &mut io::Cursor::new(&trns_grow_bytes),
+            trns_grow_bytes.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(trns_grow_budget.decoder_alloc_limit, 128 + 16 * 8 + 64);
+        assert_eq!(
+            trns_grow_budget.retained_bytes,
+            128 + trns_grow_budget.decoder_alloc_limit + 3 + 256
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
