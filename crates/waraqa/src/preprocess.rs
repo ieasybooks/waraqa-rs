@@ -4,10 +4,43 @@ use std::collections::VecDeque;
 
 use image::{DynamicImage, GrayImage, Luma, imageops::FilterType};
 
+use crate::error::{Error, Result};
 use crate::order::Box2D;
 
 /// Minimum pixel width for a scaled text-line tensor fed into the SVTR reader.
 pub(crate) const MIN_LINE_WIDTH: usize = 8;
+
+/// Maximum supported image dimension along a single axis.
+pub(crate) const MAX_IMAGE_SIDE: usize = 65_536;
+/// Maximum supported pixel count for an input image (64 megapixels).
+pub(crate) const MAX_IMAGE_PIXELS: usize = 64_000_000;
+/// Maximum pixel count for a padded line crop (~4 MiB grayscale) to prevent quadratic growth.
+const MAX_PADDED_CROP_PIXELS: usize = 4_000_000;
+/// Maximum `src_w * dst_h` pixels allowed in `image::imageops::resize`'s `Rgba32F` staging buffer
+/// (~64 MiB at 16 bytes/pixel).
+const MAX_RESIZE_TMP_PIXELS: usize = 4_000_000;
+
+/// Validate that input image dimensions stay within safe checked memory bounds.
+pub(crate) fn validate_image_dimensions(width: u32, height: u32) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    if w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+        return Err(Error::InvalidInput(format!(
+            "image dimensions {width}x{height} exceed maximum supported side length {MAX_IMAGE_SIDE}"
+        )));
+    }
+    let Some(pixels) = w.checked_mul(h) else {
+        return Err(Error::InvalidInput(format!(
+            "image dimensions {width}x{height} overflow pixel count"
+        )));
+    };
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(Error::InvalidInput(format!(
+            "image pixel count {pixels} ({width}x{height}) exceeds maximum {MAX_IMAGE_PIXELS}"
+        )));
+    }
+    Ok(())
+}
 
 const LOW_CONTRAST: f32 = 25.0;
 const UNEVEN: f32 = 40.0;
@@ -296,6 +329,55 @@ fn box_blur(src: &GrayImage, radius: usize) -> GrayImage {
     GrayImage::from_raw(w as u32, h as u32, dst).expect("matching buffer size")
 }
 
+/// Resize a grayscale image without letting `image::imageops::resize` allocate an unbounded
+/// `src_w * dst_h` `Rgba32F` intermediate buffer on extreme-aspect images.
+pub(crate) fn resize_gray_bounded(
+    src: &GrayImage,
+    dst_w: usize,
+    dst_h: usize,
+    filter: FilterType,
+) -> GrayImage {
+    let (src_w, src_h) = (src.width() as usize, src.height() as usize);
+    if src_w == dst_w && src_h == dst_h {
+        return src.clone();
+    }
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        let Ok(w_u32) = u32::try_from(dst_w) else {
+            return src.clone();
+        };
+        let Ok(h_u32) = u32::try_from(dst_h) else {
+            return src.clone();
+        };
+        return GrayImage::from_pixel(w_u32, h_u32, Luma([255]));
+    }
+    if src_w
+        .checked_mul(dst_h)
+        .is_some_and(|px| px <= MAX_RESIZE_TMP_PIXELS)
+        && let (Ok(w_u32), Ok(h_u32)) = (u32::try_from(dst_w), u32::try_from(dst_h))
+    {
+        return image::imageops::resize(src, w_u32, h_u32, filter);
+    }
+    if dst_w <= src_w && dst_h <= src_h {
+        return resize_area_gray(src, dst_w, dst_h);
+    }
+    if dst_w < src_w
+        && dst_w
+            .checked_mul(src_h)
+            .is_some_and(|px| px <= MAX_IMAGE_PIXELS)
+    {
+        let mid = resize_area_gray(src, dst_w, src_h);
+        if dst_w
+            .checked_mul(dst_h)
+            .is_some_and(|px| px <= MAX_RESIZE_TMP_PIXELS)
+            && let (Ok(w_u32), Ok(h_u32)) = (u32::try_from(dst_w), u32::try_from(dst_h))
+        {
+            return image::imageops::resize(&mid, w_u32, h_u32, filter);
+        }
+        return resize_area_gray(&mid, dst_w, dst_h);
+    }
+    resize_area_gray(src, dst_w, dst_h)
+}
+
 /// Scales a line crop to `line_height`, converting ink to `1.0` and paper to `0.0`.
 ///
 /// Uses exact box-area averaging when downscaling (`h >= line_height`) and `CatmullRom`
@@ -313,12 +395,7 @@ pub(crate) fn scale_to_height(
     let new_w = ((w as f64 * line_height as f64 / h as f64).round() as usize)
         .clamp(MIN_LINE_WIDTH, max_width);
     let resized = if h < line_height {
-        image::imageops::resize(
-            gray,
-            new_w as u32,
-            line_height as u32,
-            FilterType::CatmullRom,
-        )
+        resize_gray_bounded(gray, new_w, line_height, FilterType::CatmullRom)
     } else {
         resize_area_gray(gray, new_w, line_height)
     };
@@ -418,6 +495,78 @@ pub(crate) fn line_crop(gray: &GrayImage, b: Box2D, neighbors: &[Box2D]) -> Gray
     pad_to_paper(crop, pad_t, pad_b, pad_l, pad_r)
 }
 
+/// Proportionally shrink padding margins when extreme aspect ratios would otherwise
+/// cause quadratic memory growth or exceed safe side/pixel limits.
+fn bound_padding(
+    width: usize,
+    height: usize,
+    pad_t: usize,
+    pad_b: usize,
+    pad_l: usize,
+    pad_r: usize,
+) -> (usize, usize, usize, usize) {
+    let fits = |pt: usize, pb: usize, pl: usize, pr: usize| -> bool {
+        let Some(nw) = width.checked_add(pl).and_then(|v| v.checked_add(pr)) else {
+            return false;
+        };
+        let Some(nh) = height.checked_add(pt).and_then(|v| v.checked_add(pb)) else {
+            return false;
+        };
+        nw <= MAX_IMAGE_SIDE
+            && nh <= MAX_IMAGE_SIDE
+            && nw
+                .checked_mul(nh)
+                .is_some_and(|p| p <= MAX_PADDED_CROP_PIXELS)
+    };
+    if fits(pad_t, pad_b, pad_l, pad_r) {
+        return (pad_t, pad_b, pad_l, pad_r);
+    }
+    if !fits(0, 0, 0, 0) {
+        return (0, 0, 0, 0);
+    }
+
+    let pv = pad_t.saturating_add(pad_b) as f64;
+    let ph = pad_l.saturating_add(pad_r) as f64;
+    let wf = width as f64;
+    let hf = height as f64;
+    let budget = MAX_PADDED_CROP_PIXELS as f64;
+
+    let mut scale = 1.0_f64;
+    if ph > 0.0 {
+        scale = scale.min((MAX_IMAGE_SIDE - width) as f64 / ph);
+    }
+    if pv > 0.0 {
+        scale = scale.min((MAX_IMAGE_SIDE - height) as f64 / pv);
+    }
+    let quad_a = ph * pv;
+    let quad_b = wf * pv + hf * ph;
+    let quad_c = wf * hf - budget;
+    if quad_c < 0.0 {
+        let s_area = if quad_a > 0.0 {
+            let disc = (quad_b * quad_b - 4.0 * quad_a * quad_c).max(0.0).sqrt();
+            (-quad_b + disc) / (2.0 * quad_a)
+        } else if quad_b > 0.0 {
+            -quad_c / quad_b
+        } else {
+            1.0
+        };
+        scale = scale.min(s_area);
+    } else {
+        scale = 0.0;
+    }
+    scale = scale.clamp(0.0, 1.0);
+
+    let pt = (pad_t as f64 * scale).floor() as usize;
+    let pb = (pad_b as f64 * scale).floor() as usize;
+    let pl = (pad_l as f64 * scale).floor() as usize;
+    let pr = (pad_r as f64 * scale).floor() as usize;
+    if fits(pt, pb, pl, pr) {
+        (pt, pb, pl, pr)
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
 fn pad_to_paper(
     crop: GrayImage,
     pad_t: usize,
@@ -425,10 +574,12 @@ fn pad_to_paper(
     pad_l: usize,
     pad_r: usize,
 ) -> GrayImage {
-    if crop.width() == 0
-        || crop.height() == 0
-        || (pad_t == 0 && pad_b == 0 && pad_l == 0 && pad_r == 0)
-    {
+    let (w, h) = (crop.width() as usize, crop.height() as usize);
+    if w == 0 || h == 0 || (pad_t == 0 && pad_b == 0 && pad_l == 0 && pad_r == 0) {
+        return crop;
+    }
+    let (pad_t, pad_b, pad_l, pad_r) = bound_padding(w, h, pad_t, pad_b, pad_l, pad_r);
+    if pad_t == 0 && pad_b == 0 && pad_l == 0 && pad_r == 0 {
         return crop;
     }
     let paper = percentile_u8(crop.as_raw(), 90.0) as u8;
@@ -457,15 +608,25 @@ fn pad_constant(
     fill: u8,
 ) -> GrayImage {
     let (w, h) = (src.width() as usize, src.height() as usize);
-    let nw = w + left + right;
-    let nh = h + top + bottom;
-    let mut out = vec![fill; nw * nh];
+    let Some(nw) = w.checked_add(left).and_then(|v| v.checked_add(right)) else {
+        return src.clone();
+    };
+    let Some(nh) = h.checked_add(top).and_then(|v| v.checked_add(bottom)) else {
+        return src.clone();
+    };
+    let Some(len) = nw.checked_mul(nh) else {
+        return src.clone();
+    };
+    let (Ok(out_width), Ok(out_height)) = (u32::try_from(nw), u32::try_from(nh)) else {
+        return src.clone();
+    };
+    let mut out = vec![fill; len];
     let raw = src.as_raw();
     for y in 0..h {
         let dst_start = (top + y) * nw + left;
         out[dst_start..dst_start + w].copy_from_slice(&raw[y * w..(y + 1) * w]);
     }
-    GrayImage::from_raw(nw as u32, nh as u32, out).expect("matching padded size")
+    GrayImage::from_raw(out_width, out_height, out).expect("matching padded size")
 }
 
 pub(crate) enum PreparedLine {
@@ -1123,5 +1284,54 @@ mod tests {
         let white = GrayImage::from_pixel(4, 4, Luma([255]));
         let blurred = box_blur(&white, 2_050);
         assert!(blurred.as_raw().iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn extreme_aspect_images_stay_within_bounded_memory() {
+        // Public dimension validation rejects extreme side lengths and excessive pixel budgets.
+        validate_image_dimensions(0, 64).unwrap();
+        validate_image_dimensions(4, 50_000).unwrap();
+        assert!(matches!(
+            validate_image_dimensions(2_000_000, 1),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_image_dimensions(2_000_000, 2),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_image_dimensions(10_000, 10_000),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // 4x50_000 with two black center columns must bound quadratic crop padding.
+        let mut tall = GrayImage::from_pixel(4, 50_000, Luma([255]));
+        for y in 0..50_000 {
+            tall.put_pixel(1, y, Luma([0]));
+            tall.put_pixel(2, y, Luma([0]));
+        }
+        let crops = prepare_line_crops(&tall).finish_split(None);
+        assert_eq!(crops.len(), 1);
+        for crop in &crops {
+            assert!(
+                (crop.width() as usize) * (crop.height() as usize) <= MAX_PADDED_CROP_PIXELS,
+                "crop {}x{} exceeded padded crop budget",
+                crop.width(),
+                crop.height()
+            );
+            let (w, ink) = scale_to_height(crop, 64, 2048);
+            assert_eq!(ink.len(), w * 64);
+        }
+
+        let box_full = Box2D::new(0.0, 0.0, 4.0, 50_000.0);
+        let page_crop = line_crop(&tall, box_full, &[box_full]);
+        assert!(
+            (page_crop.width() as usize) * (page_crop.height() as usize) <= MAX_PADDED_CROP_PIXELS
+        );
+
+        // 2_000_000x1 direct resize must shrink width before upscaling height (no gigabyte staging).
+        let wide_strip = GrayImage::from_pixel(2_000_000, 1, Luma([128]));
+        let (w, ink) = scale_to_height(&wide_strip, 64, 2048);
+        assert_eq!((w, ink.len()), (2048, 2048 * 64));
     }
 }

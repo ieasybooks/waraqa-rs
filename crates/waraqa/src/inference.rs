@@ -16,6 +16,7 @@ use crate::models::{LINES_FILE, Model};
 use crate::order::{Box2D, order_lines};
 use crate::preprocess::{
     MIN_LINE_WIDTH, line_crop, normalize_contrast, prepare_line_crops, scale_to_height, to_gray,
+    validate_image_dimensions,
 };
 use crate::runtime;
 use crate::text_lines::LineDetector;
@@ -256,6 +257,7 @@ impl Waraqa {
         let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(images.len());
         let mut inputs: Vec<(usize, Vec<f32>)> = Vec::new();
         for image in images {
+            validate_image_dimensions(image.width(), image.height())?;
             let start = inputs.len();
             if image.width() == 0 || image.height() == 0 {
                 groups.push(start..start);
@@ -317,6 +319,7 @@ impl Waraqa {
     /// Detect lines, resolve Arabic RTL reading order (including spreads & multi-column),
     /// and recognize an entire scanned page.
     pub fn recognize_page(&mut self, image: &DynamicImage) -> Result<PageResult> {
+        validate_image_dimensions(image.width(), image.height())?;
         let gray = to_gray(image);
         let (oriented, boxes, rotation) = if self.auto_orient {
             self.auto_orient_page(&gray)?

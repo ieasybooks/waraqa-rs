@@ -13,6 +13,7 @@ use ort::{session::Session, value::Tensor};
 
 use crate::error::{Error, Result};
 use crate::order::Box2D;
+use crate::preprocess::{MAX_IMAGE_PIXELS, resize_gray_bounded, validate_image_dimensions};
 use crate::runtime;
 
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -56,6 +57,7 @@ impl LineDetector {
     }
 
     pub(crate) fn detect(&mut self, gray: &GrayImage) -> Result<Vec<Box2D>> {
+        validate_image_dimensions(gray.width(), gray.height())?;
         let (width, height) = (gray.width() as usize, gray.height() as usize);
         if width < 2 || height < 2 {
             return Ok(Vec::new());
@@ -64,7 +66,7 @@ impl LineDetector {
             return self.detect_single(gray);
         }
 
-        let (big, scale_x, scale_y) = prepare_small_image(gray);
+        let (big, scale_x, scale_y) = prepare_small_image(gray)?;
         let detected = self.detect_single(&big)?;
         Ok(unscale_small_boxes(
             detected, scale_x, scale_y, width, height,
@@ -102,21 +104,31 @@ impl LineDetector {
     }
 }
 
-fn prepare_small_image(gray: &GrayImage) -> (GrayImage, f32, f32) {
-    let padded = pad_replicate(gray, MARGIN);
-    let scale = (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM);
+fn prepare_small_image(gray: &GrayImage) -> Result<(GrayImage, f32, f32)> {
+    let padded = pad_replicate(gray, MARGIN)?;
+    let scale = if (padded.width() as usize) >= LONG_SIDE {
+        // `preprocess_db` downscales widths >= LONG_SIDE back to LONG_SIDE, cancelling any zoom.
+        1.0
+    } else {
+        (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM)
+    };
     if scale > 1.0 {
-        let bw = ((padded.width() as f32 * scale).round() as u32).max(1);
-        let bh = ((padded.height() as f32 * scale).round() as u32).max(1);
+        let bw = ((padded.width() as f32 * scale).round() as usize).max(1);
+        let bh = ((padded.height() as f32 * scale).round() as usize).max(1);
+        if bw.checked_mul(bh).is_none_or(|p| p > MAX_IMAGE_PIXELS) {
+            return Err(Error::InvalidInput(format!(
+                "zoomed image dimensions {bw}x{bh} exceed pixel budget {MAX_IMAGE_PIXELS}"
+            )));
+        }
         let sx = bw as f32 / padded.width() as f32;
         let sy = bh as f32 / padded.height() as f32;
-        (
-            image::imageops::resize(&padded, bw, bh, FilterType::CatmullRom),
+        Ok((
+            resize_gray_bounded(&padded, bw, bh, FilterType::CatmullRom),
             sx,
             sy,
-        )
+        ))
     } else {
-        (padded, 1.0, 1.0)
+        Ok((padded, 1.0, 1.0))
     }
 }
 
@@ -140,12 +152,31 @@ fn unscale_small_boxes(
     boxes
 }
 
-fn pad_replicate(src: &GrayImage, margin: usize) -> GrayImage {
+fn pad_replicate(src: &GrayImage, margin: usize) -> Result<GrayImage> {
     let (w, h) = (src.width() as usize, src.height() as usize);
-    let nw = w + 2 * margin;
-    let nh = h + 2 * margin;
+    let pad = margin
+        .checked_mul(2)
+        .ok_or_else(|| Error::InvalidInput("padding margin overflow".into()))?;
+    let nw = w
+        .checked_add(pad)
+        .ok_or_else(|| Error::InvalidInput("padded image width overflow".into()))?;
+    let nh = h
+        .checked_add(pad)
+        .ok_or_else(|| Error::InvalidInput("padded image height overflow".into()))?;
+    let total = nw
+        .checked_mul(nh)
+        .ok_or_else(|| Error::InvalidInput("padded image pixel count overflow".into()))?;
+    if total > MAX_IMAGE_PIXELS {
+        return Err(Error::InvalidInput(format!(
+            "padded image size {nw}x{nh} ({total} pixels) exceeds maximum {MAX_IMAGE_PIXELS}"
+        )));
+    }
+    let out_width = u32::try_from(nw)
+        .map_err(|_| Error::InvalidInput("padded image width exceeds u32".into()))?;
+    let out_height = u32::try_from(nh)
+        .map_err(|_| Error::InvalidInput("padded image height exceeds u32".into()))?;
     let raw = src.as_raw();
-    let mut out = vec![0_u8; nw * nh];
+    let mut out = vec![0_u8; total];
     for ny in 0..nh {
         let sy = ny.saturating_sub(margin).min(h - 1);
         for nx in 0..nw {
@@ -153,7 +184,8 @@ fn pad_replicate(src: &GrayImage, margin: usize) -> GrayImage {
             out[ny * nw + nx] = raw[sy * w + sx];
         }
     }
-    GrayImage::from_raw(nw as u32, nh as u32, out).expect("matching replicate pad")
+    GrayImage::from_raw(out_width, out_height, out)
+        .ok_or_else(|| Error::InvalidInput("matching replicate pad buffer mismatch".into()))
 }
 
 fn preprocess_db(gray: &GrayImage) -> (usize, usize, Vec<f32>) {
@@ -169,7 +201,7 @@ fn preprocess_db(gray: &GrayImage) -> (usize, usize, Vec<f32>) {
     let resized = if rh == h && rw == w {
         gray.clone()
     } else {
-        image::imageops::resize(gray, rw as u32, rh as u32, FilterType::Triangle)
+        resize_gray_bounded(gray, rw, rh, FilterType::Triangle)
     };
     let plane = rh * rw;
     let mut out = vec![0.0_f32; 3 * plane];
@@ -449,6 +481,8 @@ fn convex_hull(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
 
 #[cfg(test)]
 mod tests {
+    use image::Luma;
+
     use super::*;
 
     #[test]
@@ -471,7 +505,7 @@ mod tests {
     fn small_height_unscale_keeps_exact_coordinates_when_padded_exceeds_small() {
         // For height=155, padded height is 171 > SMALL (160) so prepare_small_image clamps to 1.0.
         let near_threshold = GrayImage::new(900, 155);
-        let (big, sx, sy) = prepare_small_image(&near_threshold);
+        let (big, sx, sy) = prepare_small_image(&near_threshold).unwrap();
         assert_eq!(
             (big.width(), big.height()),
             (900 + 2 * MARGIN as u32, 155 + 2 * MARGIN as u32)
@@ -490,7 +524,7 @@ mod tests {
 
         // For height=50, prepare_small_image zooms up and unscaling round-trips back accurately.
         let short = GrayImage::new(300, 50);
-        let (zoomed, zsx, zsy) = prepare_small_image(&short);
+        let (zoomed, zsx, zsy) = prepare_small_image(&short).unwrap();
         assert!(zoomed.height() >= SMALL as u32 && zsx > 2.0 && zsy > 2.0);
         let scaled_box = Box2D::new(
             (15.0 + MARGIN as f32) * zsx,
@@ -541,5 +575,14 @@ mod tests {
         let oversized = GrayImage::from_raw(64, 64, vec![200_u8; 64 * 64 + 1]).unwrap();
         let (rh, rw, data) = preprocess_db(&oversized);
         assert_eq!((rh, rw, data.len()), (64, 64, 3 * 64 * 64));
+    }
+
+    #[test]
+    fn extreme_wide_strip_does_not_zoom_or_oom_in_detector_preprocessing() {
+        let wide = GrayImage::from_pixel(2_000_000, 2, Luma([255]));
+        let (prepared, sx, sy) = prepare_small_image(&wide).unwrap();
+        assert!((sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6);
+        let (rh, rw, data) = preprocess_db(&prepared);
+        assert_eq!((rh, rw, data.len()), (32, LONG_SIDE, 3 * 32 * LONG_SIDE));
     }
 }
