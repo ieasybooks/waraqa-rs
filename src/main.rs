@@ -196,10 +196,8 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n
 /// Initial chunk buffer capacity used by `png` (`CHUNK_BUFFER_SIZE`), which doubles on growth.
 const PNG_CHUNK_BUFFER_INIT: u64 = 128;
 /// Maximum peak allocation allowed for PNG ancillary metadata chunks (including `png`'s
-/// retained chunk buffer, parsed metadata clones, and `PngDecoder::orientation()` copies).
+/// retained chunk buffer, parsed metadata clones, and `eXIf` metadata copies).
 const MAX_PNG_METADATA_BYTES: u64 = 64 * 1024 * 1024;
-/// Upper bound on decompressed `iCCP` profile bytes inside `png::Decoder`.
-const MAX_PNG_ICCP_BYTES: u64 = 16 * 1024 * 1024;
 
 struct PngMetadataBudget {
     retained_bytes: u64,
@@ -214,8 +212,6 @@ struct PngChunkSummary {
     exif_bytes: u64,
     text_raw_bytes: u64,
     text_utf8_extra: u64,
-    iccp_compressed_bytes: u64,
-    has_iccp: bool,
 }
 
 fn scan_png_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<PngChunkSummary> {
@@ -232,8 +228,6 @@ fn scan_png_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<PngC
         exif_bytes: 0,
         text_raw_bytes: 0,
         text_utf8_extra: 0,
-        iccp_compressed_bytes: 0,
-        has_iccp: false,
     };
     let mut header = [0u8; 8];
 
@@ -287,11 +281,8 @@ fn scan_png_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<PngC
                 summary.text_raw_bytes = summary.text_raw_bytes.saturating_add(len_u64.max(64));
                 summary.text_utf8_extra = summary.text_utf8_extra.saturating_add(len_u64.min(80));
             }
-            b"iCCP" => {
-                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
-                summary.iccp_compressed_bytes = summary.iccp_compressed_bytes.max(len_u64);
-                summary.has_iccp = true;
-            }
+            // `iCCP` chunks are skipped via `png::Decoder::set_ignore_iccp_chunk(true)` so they
+            // never grow `raw_bytes`, decompress, or borrow budget from pixels or text chunks.
             _ => {}
         }
 
@@ -328,14 +319,6 @@ fn inspect_png_metadata<R: Read + Seek>(
     while raw_buf_cap < summary.max_chunk_len {
         raw_buf_cap = raw_buf_cap.saturating_mul(2);
     }
-    let iccp_retained_upper = if summary.has_iccp {
-        summary
-            .iccp_compressed_bytes
-            .saturating_mul(1032)
-            .min(MAX_PNG_ICCP_BYTES)
-    } else {
-        0
-    };
     // Exact upper bound for one RGBA16 output scanline reserved by `png::Reader::next_frame`.
     let scanline_headroom = u64::from(summary.ihdr_width.unwrap_or(MAX_DECODE_SIDE))
         .saturating_mul(8)
@@ -343,7 +326,6 @@ fn inspect_png_metadata<R: Read + Seek>(
     let png_charged_raw = raw_buf_cap.saturating_sub(PNG_CHUNK_BUFFER_INIT);
     let decoder_alloc_limit = png_charged_raw
         .saturating_add(summary.text_raw_bytes)
-        .saturating_add(iccp_retained_upper)
         .saturating_add(scanline_headroom);
     // Upper bound on all memory retained by `PngDecoder`: `png::Limits::bytes` charges plus
     // uncharged initial chunk buffer, Latin-1 -> UTF-8 expansion, `info.palette`, `info.trns`,
@@ -1010,6 +992,165 @@ fn reserve_decoder_limits(
     Ok(orientation)
 }
 
+fn png_error_to_image(err: png::DecodingError) -> image::ImageError {
+    match err {
+        png::DecodingError::IoError(io_err) => image::ImageError::IoError(io_err),
+        err @ png::DecodingError::Format(_) => image::ImageError::Decoding(
+            image::error::DecodingError::new(ImageFormat::Png.into(), err),
+        ),
+        err @ png::DecodingError::Parameter(_) => {
+            image::ImageError::Parameter(image::error::ParameterError::from_kind(
+                image::error::ParameterErrorKind::Generic(err.to_string()),
+            ))
+        }
+        png::DecodingError::LimitsExceeded => image::ImageError::Limits(
+            image::error::LimitError::from_kind(image::error::LimitErrorKind::InsufficientMemory),
+        ),
+    }
+}
+
+/// PNG decoder backed directly by `png::Decoder` with `set_ignore_iccp_chunk(true)` so unused
+/// ICC profiles never consume `png::Limits::bytes` or depend on chunk ordering.
+struct PngDecoderIgnoringIccp<R: io::BufRead + io::Seek> {
+    color_type: image::ColorType,
+    reader: png::Reader<R>,
+}
+
+impl<R: io::BufRead + io::Seek> PngDecoderIgnoringIccp<R> {
+    fn with_limits(r: R, limits: &Limits) -> image::ImageResult<Self> {
+        let max_bytes = usize::try_from(limits.max_alloc.unwrap_or(u64::MAX)).unwrap_or(usize::MAX);
+        let mut decoder = png::Decoder::new_with_limits(r, png::Limits { bytes: max_bytes });
+        decoder.set_ignore_text_chunk(false);
+        decoder.set_ignore_iccp_chunk(true);
+
+        let info = decoder.read_header_info().map_err(png_error_to_image)?;
+        limits.check_dimensions(info.width, info.height)?;
+
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let reader = decoder.read_info().map_err(png_error_to_image)?;
+        let (png_color, bits) = reader.output_color_type();
+        let color_type = match (png_color, bits) {
+            (png::ColorType::Grayscale, png::BitDepth::Eight) => image::ColorType::L8,
+            (png::ColorType::Grayscale, png::BitDepth::Sixteen) => image::ColorType::L16,
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => image::ColorType::La8,
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => image::ColorType::La16,
+            (png::ColorType::Rgb, png::BitDepth::Eight) => image::ColorType::Rgb8,
+            (png::ColorType::Rgb, png::BitDepth::Sixteen) => image::ColorType::Rgb16,
+            (png::ColorType::Rgba, png::BitDepth::Eight) => image::ColorType::Rgba8,
+            (png::ColorType::Rgba, png::BitDepth::Sixteen) => image::ColorType::Rgba16,
+            _ => {
+                return Err(image::ImageError::Unsupported(
+                    image::error::UnsupportedError::from_format_and_kind(
+                        ImageFormat::Png.into(),
+                        image::error::UnsupportedErrorKind::Color(
+                            image::ExtendedColorType::Unknown(bits as u8),
+                        ),
+                    ),
+                ));
+            }
+        };
+
+        Ok(Self { color_type, reader })
+    }
+}
+
+impl<R: io::BufRead + io::Seek> ImageDecoder for PngDecoderIgnoringIccp<R> {
+    fn dimensions(&self) -> (u32, u32) {
+        self.reader.info().size()
+    }
+
+    fn color_type(&self) -> image::ColorType {
+        self.color_type
+    }
+
+    fn icc_profile(&mut self) -> image::ImageResult<Option<Vec<u8>>> {
+        Ok(self
+            .reader
+            .info()
+            .icc_profile
+            .as_deref()
+            .map(ToOwned::to_owned))
+    }
+
+    fn exif_metadata(&mut self) -> image::ImageResult<Option<Vec<u8>>> {
+        Ok(self
+            .reader
+            .info()
+            .exif_metadata
+            .as_deref()
+            .map(ToOwned::to_owned))
+    }
+
+    fn orientation(&mut self) -> image::ImageResult<Orientation> {
+        Ok(self
+            .reader
+            .info()
+            .exif_metadata
+            .as_deref()
+            .and_then(Orientation::from_exif_chunk)
+            .unwrap_or(Orientation::NoTransforms))
+    }
+
+    fn read_image(mut self, buf: &mut [u8]) -> image::ImageResult<()> {
+        assert_eq!(u64::try_from(buf.len()), Ok(self.total_bytes()));
+        self.reader.next_frame(buf).map_err(png_error_to_image)?;
+        let bpc = self.color_type().bytes_per_pixel() / self.color_type().channel_count();
+        if bpc == 2 {
+            for chunk in buf.as_chunks_mut::<2>().0 {
+                *chunk = u16::from_be_bytes(*chunk).to_ne_bytes();
+            }
+        }
+        Ok(())
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
+        (*self).read_image(buf)
+    }
+
+    fn set_limits(&mut self, limits: Limits) -> image::ImageResult<()> {
+        let (width, height) = self.dimensions();
+        limits.check_dimensions(width, height)?;
+        Ok(())
+    }
+}
+
+fn open_png_decoder<R: io::BufRead + io::Seek>(
+    path: &Path,
+    mut buf_reader: R,
+    file_len: u64,
+    limits: &mut Limits,
+) -> anyhow::Result<(PngDecoderIgnoringIccp<R>, PngMetadataBudget)> {
+    let png_budget = inspect_png_metadata(path, &mut buf_reader, file_len)?;
+    let mut png_limits = limits.clone();
+    png_limits.max_alloc = Some(png_budget.decoder_alloc_limit);
+    limits
+        .reserve(png_budget.retained_bytes)
+        .with_context(|| format!("reserving PNG metadata buffer for {}", path.display()))?;
+    let decoder = PngDecoderIgnoringIccp::with_limits(buf_reader, &png_limits)
+        .with_context(|| format!("decoding image {}", path.display()))?;
+    Ok((decoder, png_budget))
+}
+
+fn decode_oriented_image(
+    path: &Path,
+    mut decoder: impl ImageDecoder,
+    limits: &mut Limits,
+    retained_input_bytes: u64,
+    decoder_scratch_bytes: u64,
+) -> anyhow::Result<DynamicImage> {
+    let orientation = reserve_decoder_limits(
+        path,
+        &mut decoder,
+        limits,
+        retained_input_bytes,
+        decoder_scratch_bytes,
+    )?;
+    let mut img = DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("reading pixels of {}", path.display()))?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     let (bounded, file_len) = BoundedFile::open(path, MAX_DECODE_BYTES)?;
     let mut reader = ImageReader::new(io::BufReader::new(bounded));
@@ -1023,6 +1164,11 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
+    if reader.format() == Some(ImageFormat::Png) {
+        let buf_reader = reader.into_inner();
+        let (decoder, png_budget) = open_png_decoder(path, buf_reader, file_len, &mut limits)?;
+        return decode_oriented_image(path, decoder, &mut limits, png_budget.retained_bytes, 0);
+    }
     let mut reader_limits = limits.clone();
     let (retained_input_bytes, decoder_scratch_bytes) = match reader.format() {
         Some(ImageFormat::Jpeg) => {
@@ -1038,16 +1184,6 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
             reader_limits = limits.clone();
             (file_len, scratch)
         }
-        Some(ImageFormat::Png) => {
-            let mut buf_reader = reader.into_inner();
-            let png_budget = inspect_png_metadata(path, &mut buf_reader, file_len)?;
-            reader = ImageReader::with_format(buf_reader, ImageFormat::Png);
-            limits
-                .reserve(png_budget.retained_bytes)
-                .with_context(|| format!("reserving PNG metadata buffer for {}", path.display()))?;
-            reader_limits.max_alloc = Some(png_budget.decoder_alloc_limit);
-            (png_budget.retained_bytes, 0)
-        }
         Some(ImageFormat::WebP) => {
             let mut buf_reader = reader.into_inner();
             let scratch = inspect_webp_decode_scratch(path, &mut buf_reader, file_len)?;
@@ -1057,20 +1193,16 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
         _ => (0, 0),
     };
     reader.limits(reader_limits);
-    let mut decoder = reader
+    let decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
-    let orientation = reserve_decoder_limits(
+    decode_oriented_image(
         path,
-        &mut decoder,
+        decoder,
         &mut limits,
         retained_input_bytes,
         decoder_scratch_bytes,
-    )?;
-    let mut img = DynamicImage::from_decoder(decoder)
-        .with_context(|| format!("reading pixels of {}", path.display()))?;
-    img.apply_orientation(orientation);
-    Ok(img)
+    )
 }
 
 fn is_broken_pipe(err: &anyhow::Error) -> bool {
@@ -1845,8 +1977,7 @@ mod tests {
             .is_err()
         );
 
-        // Tight IHDR-based scanline headroom prevents a 17 MiB ICC profile from fitting inside
-        // the 16 MiB `MAX_PNG_ICCP_BYTES` cap on a 24x32 PNG.
+        // Unused `iCCP` chunks are skipped by `PngDecoderIgnoringIccp` and reserve 0 bytes.
         let icc_png = dir.join("icc-24x32.png");
         let icc_compressed = 18 * 1024u32;
         {
@@ -1861,8 +1992,93 @@ mod tests {
         let mut f = fs::File::open(&icc_png).unwrap();
         let icc_len = f.metadata().unwrap().len();
         let icc_budget = inspect_png_metadata(&icc_png, &mut f, icc_len).unwrap();
-        assert!(icc_budget.decoder_alloc_limit < 17 * 1024 * 1024);
-        assert!(icc_budget.decoder_alloc_limit >= MAX_PNG_ICCP_BYTES + 24 * 8);
+        assert_eq!(icc_budget.decoder_alloc_limit, 24 * 8 + 64);
+        assert_eq!(icc_budget.retained_bytes, 128 + 24 * 8 + 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_decoder_ignores_iccp_regardless_of_chunk_order_and_preserves_orientation() {
+        let dir =
+            std::env::temp_dir().join(format!("waraqa-png-iccp-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_png = dir.join("base.png");
+        image::GrayImage::from_pixel(40, 32, image::Luma([210]))
+            .save(&base_png)
+            .unwrap();
+        let base_bytes = fs::read(&base_png).unwrap();
+
+        // Build a valid `iCCP` chunk (512 KiB stored zlib profile), a 1 MiB `tEXt` chunk,
+        // and an `eXIf` chunk declaring orientation 6 (Rotate90 -> 32x40).
+        let mut iccp_body = Vec::from(&b"ICC Profile\0\0"[..]);
+        iccp_body.extend_from_slice(&zlib_stored(&vec![0x42u8; 512 * 1024]));
+        let mut iccp_chunk = Vec::new();
+        write_png_chunk(&mut iccp_chunk, *b"iCCP", &iccp_body);
+
+        let mut text_body = Vec::from(&b"Description\0"[..]);
+        text_body.resize(1024 * 1024, b'a');
+        let mut text_chunk = Vec::new();
+        write_png_chunk(&mut text_chunk, *b"tEXt", &text_body);
+
+        let mut exif = [0u8; 26];
+        exif[..8].copy_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+        exif[8..10].copy_from_slice(&1u16.to_le_bytes());
+        exif[10..12].copy_from_slice(&0x0112u16.to_le_bytes());
+        exif[12..14].copy_from_slice(&3u16.to_le_bytes());
+        exif[14..18].copy_from_slice(&1u32.to_le_bytes());
+        exif[18..22].copy_from_slice(&6u32.to_le_bytes());
+        let mut exif_chunk = Vec::new();
+        write_png_chunk(&mut exif_chunk, *b"eXIf", &exif);
+
+        let mut budgets = Vec::new();
+        for (name, first, second) in [
+            ("icc-then-text.png", &iccp_chunk, &text_chunk),
+            ("text-then-icc.png", &text_chunk, &iccp_chunk),
+        ] {
+            let path = dir.join(name);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&base_bytes[..33]);
+            bytes.extend_from_slice(first);
+            bytes.extend_from_slice(second);
+            bytes.extend_from_slice(&exif_chunk);
+            bytes.extend_from_slice(&base_bytes[33..]);
+            fs::write(&path, &bytes).unwrap();
+
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_DECODE_SIDE);
+            limits.max_image_height = Some(MAX_DECODE_SIDE);
+            limits.max_alloc = Some(MAX_DECODE_BYTES);
+            let (mut decoder, budget) = open_png_decoder(
+                &path,
+                io::Cursor::new(&bytes),
+                bytes.len() as u64,
+                &mut limits,
+            )
+            .unwrap();
+            assert_eq!(decoder.icc_profile().unwrap(), None);
+            assert_eq!(decoder.orientation().unwrap(), Orientation::Rotate90);
+            budgets.push((budget.decoder_alloc_limit, budget.retained_bytes));
+
+            let img = open_image_oriented(&path).unwrap();
+            assert_eq!((img.width(), img.height()), (32, 40));
+        }
+        assert_eq!(budgets[0], budgets[1]);
+
+        // Truncated `iCCP` chunks still fail cleanly with unexpected EOF while skipping.
+        let truncated_path = dir.join("truncated-iccp.png");
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&base_bytes[..33]);
+        truncated.extend_from_slice(&1449u32.to_be_bytes());
+        truncated.extend_from_slice(b"iCCP");
+        truncated.extend_from_slice(&[0u8; 20]);
+        fs::write(&truncated_path, &truncated).unwrap();
+        let err = open_image_oriented(&truncated_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected end of file"),
+            "{err:#}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
