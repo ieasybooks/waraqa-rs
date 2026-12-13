@@ -1,6 +1,7 @@
 //! Command-line interface for Waraqa Arabic OCR (`waraqa-cli`).
 
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -63,7 +64,23 @@ fn usage() -> &'static str {
        -V, --version            Show version"
 }
 
-fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action> {
+fn next_path_arg(it: &mut impl Iterator<Item = OsString>, flag: &str) -> anyhow::Result<PathBuf> {
+    it.next()
+        .map(PathBuf::from)
+        .with_context(|| format!("{flag} requires a path"))
+}
+
+fn next_utf8_arg(
+    it: &mut impl Iterator<Item = OsString>,
+    flag: &str,
+    missing: &str,
+) -> anyhow::Result<String> {
+    let raw = it.next().with_context(|| missing.to_owned())?;
+    raw.into_string()
+        .map_err(|raw| anyhow::anyhow!("invalid {flag}: {}", raw.to_string_lossy()))
+}
+
+fn parse_args<I: IntoIterator<Item = OsString>>(iter: I) -> anyhow::Result<Action> {
     let mut inputs = Vec::new();
     let mut model = Model::V1;
     let mut model_dir: Option<PathBuf> = None;
@@ -82,45 +99,42 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Action>
             inputs.push(PathBuf::from(arg));
             continue;
         }
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Action::Help),
-            "-V" | "--version" => return Ok(Action::Version),
-            "--" => positional_only = true,
-            "--model" => {
-                let val = it
-                    .next()
-                    .context("--model requires a value (v1 or v1-int8)")?;
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Action::Help),
+            Some("-V" | "--version") => return Ok(Action::Version),
+            Some("--") => positional_only = true,
+            Some("--model") => {
+                let val = next_utf8_arg(
+                    &mut it,
+                    "--model",
+                    "--model requires a value (v1 or v1-int8)",
+                )?;
                 model = val.parse().context("invalid --model")?;
             }
-            "--model-dir" => {
-                model_dir = Some(PathBuf::from(
-                    it.next().context("--model-dir requires a path")?,
-                ));
-            }
-            "--cache-dir" => {
-                cache_dir = Some(PathBuf::from(
-                    it.next().context("--cache-dir requires a path")?,
-                ));
-            }
-            "--ort-library" => {
-                runtime_path = Some(PathBuf::from(
-                    it.next().context("--ort-library requires a path")?,
-                ));
-            }
-            "--threads" => {
-                let val = it.next().context("--threads requires a positive integer")?;
+            Some("--model-dir") => model_dir = Some(next_path_arg(&mut it, "--model-dir")?),
+            Some("--cache-dir") => cache_dir = Some(next_path_arg(&mut it, "--cache-dir")?),
+            Some("--ort-library") => runtime_path = Some(next_path_arg(&mut it, "--ort-library")?),
+            Some("--threads") => {
+                let val = next_utf8_arg(
+                    &mut it,
+                    "--threads",
+                    "--threads requires a positive integer",
+                )?;
                 let parsed: usize = val.parse().context("invalid --threads")?;
                 if parsed == 0 {
                     bail!("--threads must be at least 1");
                 }
                 threads = Some(parsed);
             }
-            "--line" => line_mode = true,
-            "--json" => json = true,
-            "--no-auto-orient" => auto_orient = false,
-            "--download" => download_only = true,
-            other if other.starts_with('-') => bail!("unknown flag: {other}\n\n{}", usage()),
-            path => inputs.push(PathBuf::from(path)),
+            Some("--line") => line_mode = true,
+            Some("--json") => json = true,
+            Some("--no-auto-orient") => auto_orient = false,
+            Some("--download") => download_only = true,
+            Some(other) if other.starts_with('-') => bail!("unknown flag: {other}\n\n{}", usage()),
+            None if arg.as_encoded_bytes().starts_with(b"-") => {
+                bail!("unknown flag: {}\n\n{}", arg.to_string_lossy(), usage())
+            }
+            _ => inputs.push(PathBuf::from(arg)),
         }
     }
 
@@ -184,7 +198,7 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
 }
 
 fn run() -> anyhow::Result<()> {
-    let args = match parse_args(env::args().skip(1))? {
+    let args = match parse_args(env::args_os().skip(1))? {
         Action::Help => {
             println!("{}", usage());
             return Ok(());
@@ -287,7 +301,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> anyhow::Result<Action> {
-        parse_args(args.iter().map(|s| (*s).to_owned()))
+        parse_args(args.iter().map(OsString::from))
     }
 
     #[test]
@@ -435,5 +449,35 @@ mod tests {
                 decoded.get_pixel(28, 12)[0]
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_args_preserves_non_utf8_unix_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_dir = OsString::from_vec(b"/tmp/models_\xff".to_vec());
+        let bad_ort = OsString::from_vec(b"/tmp/libort_\xfe.so".to_vec());
+        let bad_img = OsString::from_vec(b"scan_\xff.png".to_vec());
+        let bad_dash = OsString::from_vec(b"-scan_\xfe.png".to_vec());
+
+        let Action::Run(run) = parse_args([
+            OsString::from("--model-dir"),
+            bad_dir.clone(),
+            OsString::from("--ort-library"),
+            bad_ort.clone(),
+            bad_img.clone(),
+            OsString::from("--"),
+            bad_dash.clone(),
+        ])
+        .unwrap() else {
+            panic!("expected Run action");
+        };
+        assert_eq!(run.source, ModelSource::LocalDir(PathBuf::from(bad_dir)));
+        assert_eq!(run.runtime_path, Some(PathBuf::from(bad_ort)));
+        assert_eq!(
+            run.inputs,
+            vec![PathBuf::from(bad_img), PathBuf::from(bad_dash)]
+        );
     }
 }
