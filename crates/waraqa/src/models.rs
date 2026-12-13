@@ -282,15 +282,36 @@ fn install_staged_file(staged: &Path, dest: &Path, expected: &ModelFile) -> Resu
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => verify_file(dest, expected),
         Err(error) if error.kind() == ErrorKind::Unsupported => {
-            if fs::symlink_metadata(dest).is_ok() {
-                verify_file(dest, expected)
-            } else {
-                fs::rename(staged, dest)?;
-                Ok(())
-            }
+            copy_no_clobber(staged, dest, expected)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(feature = "download")]
+fn copy_no_clobber(staged: &Path, dest: &Path, expected: &ModelFile) -> Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::ErrorKind;
+
+    let mut out = match OpenOptions::new().write(true).create_new(true).open(dest) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return verify_file(dest, expected);
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let copy_result = File::open(staged).map_err(Error::from).and_then(|mut src| {
+        check_stream(&mut src, &mut out, expected, expected.name)?;
+        out.flush()?;
+        Ok(())
+    });
+
+    drop(out);
+    if copy_result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    copy_result
 }
 
 /// Verify a single model file against its expected byte count and SHA-256 digest.
@@ -614,5 +635,43 @@ mod tests {
         let good_link = dir.path().join("good-link.onnx");
         std::os::unix::fs::symlink(&real, &good_link).unwrap();
         verify_file(&good_link, &expected).unwrap();
+    }
+
+    #[cfg(feature = "download")]
+    #[test]
+    fn copy_no_clobber_creates_missing_and_never_overwrites_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = ModelFile {
+            name: "sample.onnx",
+            url: "https://example.invalid/sample.onnx",
+            bytes: 5,
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        };
+        let staged = dir.path().join("staged.onnx");
+        std::fs::write(&staged, b"hello").unwrap();
+
+        // 1. Missing destination is created atomically via O_CREAT|O_EXCL and verified.
+        let dest = dir.path().join("dest.onnx");
+        copy_no_clobber(&staged, &dest, &expected).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+
+        // 2. Existing valid destination is preserved without clobbering (even if staged differs).
+        let bogus_staged = dir.path().join("bogus.onnx");
+        std::fs::write(&bogus_staged, b"xxxxx").unwrap();
+        copy_no_clobber(&bogus_staged, &dest, &expected).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+
+        // 3. Existing corrupt destination fails verification and is never overwritten.
+        let corrupt_dest = dir.path().join("corrupt.onnx");
+        std::fs::write(&corrupt_dest, b"bad-data").unwrap();
+        let err = copy_no_clobber(&staged, &corrupt_dest, &expected).unwrap_err();
+        assert!(matches!(err, Error::Model(_)), "{err:?}");
+        assert_eq!(std::fs::read(&corrupt_dest).unwrap(), b"bad-data");
+
+        // 4. Failed copy from corrupt staged file cleans up the newly created destination.
+        let failed_dest = dir.path().join("failed.onnx");
+        let err = copy_no_clobber(&bogus_staged, &failed_dest, &expected).unwrap_err();
+        assert!(matches!(err, Error::Model(_)), "{err:?}");
+        assert!(!failed_dest.exists());
     }
 }
