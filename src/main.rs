@@ -194,18 +194,98 @@ const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BUFFERED_INPUT_BYTES: u64 = 128 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 /// Initial chunk buffer capacity used by `png` (`CHUNK_BUFFER_SIZE`), which doubles on growth.
-const PNG_CHUNK_BUFFER_INIT: u64 = 32 * 1024;
+const PNG_CHUNK_BUFFER_INIT: u64 = 128;
 /// Maximum peak allocation allowed for PNG ancillary metadata chunks (including `png`'s
 /// retained chunk buffer, parsed metadata clones, and `PngDecoder::orientation()` copies).
 const MAX_PNG_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on decompressed `iCCP` profile bytes inside `png::Decoder`.
 const MAX_PNG_ICCP_BYTES: u64 = 16 * 1024 * 1024;
-/// Extra headroom in `png::Limits` for a single decoded scanline (`65_536 * 8` bytes for RGBA16).
-const PNG_SCANLINE_HEADROOM: u64 = 1024 * 1024;
 
 struct PngMetadataBudget {
     retained_bytes: u64,
     decoder_alloc_limit: u64,
+}
+
+struct PngChunkSummary {
+    ihdr_width: Option<u32>,
+    max_chunk_len: u64,
+    exif_bytes: u64,
+    text_raw_bytes: u64,
+    text_utf8_extra: u64,
+    iccp_compressed_bytes: u64,
+    has_iccp: bool,
+}
+
+fn scan_png_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<PngChunkSummary> {
+    let mut sig = [0u8; 8];
+    if reader.read_exact(&mut sig).is_err() || sig != PNG_SIGNATURE {
+        return None;
+    }
+
+    let mut summary = PngChunkSummary {
+        ihdr_width: None,
+        max_chunk_len: 0,
+        exif_bytes: 0,
+        text_raw_bytes: 0,
+        text_utf8_extra: 0,
+        iccp_compressed_bytes: 0,
+        has_iccp: false,
+    };
+    let mut header = [0u8; 8];
+
+    while reader.read_exact(&mut header).is_ok() {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        if len > i32::MAX as u32 {
+            break;
+        }
+        let chunk_type = [header[4], header[5], header[6], header[7]];
+        if chunk_type == *b"IDAT" || chunk_type == *b"IEND" {
+            break;
+        }
+
+        let Ok(pos) = reader.stream_position() else {
+            break;
+        };
+        let len_u64 = u64::from(len);
+        match &chunk_type {
+            b"IHDR" if len == 13 && summary.ihdr_width.is_none() => {
+                let mut w_bytes = [0u8; 4];
+                if reader.read_exact(&mut w_bytes).is_ok() {
+                    summary.ihdr_width = Some(u32::from_be_bytes(w_bytes).min(MAX_DECODE_SIDE));
+                }
+            }
+            b"eXIf" => {
+                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
+                summary.exif_bytes = summary.exif_bytes.max(len_u64);
+            }
+            b"tEXt" => {
+                // `png` decodes Latin-1 `tEXt` bytes to UTF-8 `String` (up to 2x expansion)
+                // while only reserving `len` against `png::Limits::bytes`.
+                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
+                summary.text_raw_bytes = summary.text_raw_bytes.saturating_add(len_u64.max(64));
+                summary.text_utf8_extra = summary.text_utf8_extra.saturating_add(len_u64);
+            }
+            b"zTXt" | b"iTXt" => {
+                // `zTXt`/`iTXt` keywords (<= 79 Latin-1 bytes) expand to UTF-8; payloads stay 1x.
+                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
+                summary.text_raw_bytes = summary.text_raw_bytes.saturating_add(len_u64.max(64));
+                summary.text_utf8_extra = summary.text_utf8_extra.saturating_add(len_u64.min(80));
+            }
+            b"iCCP" => {
+                summary.max_chunk_len = summary.max_chunk_len.max(len_u64);
+                summary.iccp_compressed_bytes = summary.iccp_compressed_bytes.max(len_u64);
+                summary.has_iccp = true;
+            }
+            _ => {}
+        }
+
+        let next = pos.saturating_add(len_u64).saturating_add(4);
+        if (file_len > 0 && next > file_len) || reader.seek(io::SeekFrom::Start(next)).is_err() {
+            break;
+        }
+    }
+
+    Some(summary)
 }
 
 fn inspect_png_metadata<R: Read + Seek>(
@@ -216,88 +296,48 @@ fn inspect_png_metadata<R: Read + Seek>(
     reader
         .seek(io::SeekFrom::Start(0))
         .with_context(|| format!("rewinding PNG {}", path.display()))?;
-
-    let mut sig = [0u8; 8];
-    if reader.read_exact(&mut sig).is_err() || sig != PNG_SIGNATURE {
-        reader
-            .seek(io::SeekFrom::Start(0))
-            .with_context(|| format!("rewinding PNG {}", path.display()))?;
-        return Ok(PngMetadataBudget {
-            retained_bytes: 0,
-            decoder_alloc_limit: MAX_PNG_METADATA_BYTES,
-        });
-    }
-
-    let mut max_chunk_len = 0u64;
-    let mut exif_bytes = 0u64;
-    let mut text_bytes = 0u64;
-    let mut iccp_compressed_bytes = 0u64;
-    let mut has_iccp = false;
-    let mut header = [0u8; 8];
-
-    loop {
-        if reader.read_exact(&mut header).is_err() {
-            break;
-        }
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        if len > i32::MAX as u32 {
-            break;
-        }
-        let chunk_type = [header[4], header[5], header[6], header[7]];
-        if chunk_type == *b"IDAT" || chunk_type == *b"IEND" {
-            break;
-        }
-
-        let len_u64 = u64::from(len);
-        match &chunk_type {
-            b"eXIf" => {
-                max_chunk_len = max_chunk_len.max(len_u64);
-                exif_bytes = exif_bytes.max(len_u64);
-            }
-            b"tEXt" | b"zTXt" | b"iTXt" => {
-                max_chunk_len = max_chunk_len.max(len_u64);
-                text_bytes = text_bytes.saturating_add(len_u64.max(64));
-            }
-            b"iCCP" => {
-                max_chunk_len = max_chunk_len.max(len_u64);
-                iccp_compressed_bytes = iccp_compressed_bytes.max(len_u64);
-                has_iccp = true;
-            }
-            _ => {}
-        }
-
-        let pos = reader.stream_position()?;
-        let next = pos.saturating_add(len_u64).saturating_add(4);
-        if file_len > 0 && next > file_len {
-            break;
-        }
-        if reader.seek(io::SeekFrom::Start(next)).is_err() {
-            break;
-        }
-    }
-
+    let summary = scan_png_chunks(reader, file_len);
     reader
         .seek(io::SeekFrom::Start(0))
         .with_context(|| format!("rewinding PNG {}", path.display()))?;
 
+    let Some(summary) = summary else {
+        return Ok(PngMetadataBudget {
+            retained_bytes: 0,
+            decoder_alloc_limit: MAX_PNG_METADATA_BYTES,
+        });
+    };
+
     let mut raw_buf_cap = PNG_CHUNK_BUFFER_INIT;
-    while raw_buf_cap < max_chunk_len {
+    while raw_buf_cap < summary.max_chunk_len {
         raw_buf_cap = raw_buf_cap.saturating_mul(2);
     }
-    let iccp_retained_upper = if has_iccp {
-        iccp_compressed_bytes
+    let iccp_retained_upper = if summary.has_iccp {
+        summary
+            .iccp_compressed_bytes
             .saturating_mul(1032)
             .min(MAX_PNG_ICCP_BYTES)
     } else {
         0
     };
-    let retained_bytes = raw_buf_cap
-        .saturating_add(exif_bytes)
-        .saturating_add(text_bytes)
-        .saturating_add(iccp_retained_upper);
-    // `png` retains `raw_bytes` and clones `eXIf` into `info.exif_metadata`, and
-    // `PngDecoder::orientation()` clones `info.exif_metadata` a third time.
-    let orientation_peak = retained_bytes.saturating_add(exif_bytes);
+    // Exact upper bound for one RGBA16 output scanline reserved by `png::Reader::next_frame`.
+    let scanline_headroom = u64::from(summary.ihdr_width.unwrap_or(MAX_DECODE_SIDE))
+        .saturating_mul(8)
+        .saturating_add(64);
+    let png_charged_raw = raw_buf_cap.saturating_sub(PNG_CHUNK_BUFFER_INIT);
+    let decoder_alloc_limit = png_charged_raw
+        .saturating_add(summary.text_raw_bytes)
+        .saturating_add(iccp_retained_upper)
+        .saturating_add(scanline_headroom);
+    // Upper bound on all memory retained by `PngDecoder`: `png::Limits::bytes` charges plus
+    // uncharged initial chunk buffer, Latin-1 -> UTF-8 expansion, and `info.exif_metadata`.
+    let retained_bytes = PNG_CHUNK_BUFFER_INIT
+        .saturating_add(decoder_alloc_limit)
+        .saturating_add(summary.text_utf8_extra)
+        .saturating_add(summary.exif_bytes);
+    // `PngDecoder::orientation()` clones `info.exif_metadata` while `raw_bytes` and
+    // `info.exif_metadata` are live.
+    let orientation_peak = retained_bytes.saturating_add(summary.exif_bytes);
     let realloc_peak = if raw_buf_cap > PNG_CHUNK_BUFFER_INIT {
         retained_bytes.saturating_add(raw_buf_cap / 2)
     } else {
@@ -311,10 +351,6 @@ fn inspect_png_metadata<R: Read + Seek>(
         );
     }
 
-    let decoder_alloc_limit = raw_buf_cap
-        .saturating_add(text_bytes)
-        .saturating_add(iccp_retained_upper)
-        .saturating_add(PNG_SCANLINE_HEADROOM);
     Ok(PngMetadataBudget {
         retained_bytes,
         decoder_alloc_limit,
@@ -1491,7 +1527,74 @@ mod tests {
         let mut f = fs::File::open(&moderate_exif).unwrap();
         let file_len = f.metadata().unwrap().len();
         let budget = inspect_png_metadata(&moderate_exif, &mut f, file_len).unwrap();
-        assert_eq!(budget.retained_bytes, (16 + 15) * 1024 * 1024);
+        assert_eq!(budget.retained_bytes, (16 + 15) * 1024 * 1024 + 24 * 8 + 64);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_png_metadata_accounts_for_latin1_expansion_and_tight_icc_cap() {
+        let dir = std::env::temp_dir().join(format!("waraqa-png-text-icc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let base_png = dir.join("base.png");
+        image::GrayImage::from_pixel(24, 32, image::Luma([200]))
+            .save(&base_png)
+            .unwrap();
+        let base_bytes = fs::read(&base_png).unwrap();
+
+        // Four 4 MiB Latin-1 `tEXt` chunks account for worst-case 2x UTF-8 expansion (32 MiB)
+        // plus 4 MiB chunk buffer = 36 MiB retained, rejecting an 8000x8000 RGBA16 image (512 MB).
+        let text_png = dir.join("latin1-text.png");
+        let chunk_4mib = 4 * 1024 * 1024u32;
+        {
+            let mut f = fs::File::create(&text_png).unwrap();
+            f.write_all(&base_bytes[..33]).unwrap();
+            for _ in 0..4 {
+                f.write_all(&chunk_4mib.to_be_bytes()).unwrap();
+                f.write_all(b"tEXt").unwrap();
+                f.seek(io::SeekFrom::Current(i64::from(chunk_4mib) + 4))
+                    .unwrap();
+            }
+            f.write_all(&base_bytes[33..]).unwrap();
+        }
+        let mut f = fs::File::open(&text_png).unwrap();
+        let text_len = f.metadata().unwrap().len();
+        let text_budget = inspect_png_metadata(&text_png, &mut f, text_len).unwrap();
+        assert_eq!(
+            text_budget.retained_bytes,
+            (4 + 16 + 16) * 1024 * 1024 + 24 * 8 + 64
+        );
+        assert!(
+            validate_decode_budget(
+                &text_png,
+                8_000,
+                8_000,
+                512_000_000,
+                Orientation::NoTransforms,
+                text_budget.retained_bytes,
+                0,
+            )
+            .is_err()
+        );
+
+        // Tight IHDR-based scanline headroom prevents a 17 MiB ICC profile from fitting inside
+        // the 16 MiB `MAX_PNG_ICCP_BYTES` cap on a 24x32 PNG.
+        let icc_png = dir.join("icc-24x32.png");
+        let icc_compressed = 18 * 1024u32;
+        {
+            let mut f = fs::File::create(&icc_png).unwrap();
+            f.write_all(&base_bytes[..33]).unwrap();
+            f.write_all(&icc_compressed.to_be_bytes()).unwrap();
+            f.write_all(b"iCCP").unwrap();
+            f.seek(io::SeekFrom::Current(i64::from(icc_compressed) + 4))
+                .unwrap();
+            f.write_all(&base_bytes[33..]).unwrap();
+        }
+        let mut f = fs::File::open(&icc_png).unwrap();
+        let icc_len = f.metadata().unwrap().len();
+        let icc_budget = inspect_png_metadata(&icc_png, &mut f, icc_len).unwrap();
+        assert!(icc_budget.decoder_alloc_limit < 17 * 1024 * 1024);
+        assert!(icc_budget.decoder_alloc_limit >= MAX_PNG_ICCP_BYTES + 24 * 8);
 
         let _ = fs::remove_dir_all(&dir);
     }
