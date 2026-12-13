@@ -21,6 +21,8 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 const SMALL: usize = 160;
 const MAX_ZOOM: f32 = 4.0;
 const MARGIN: usize = 8;
+/// Maximum zoomed pixel count in `prepare_small_image` (~4 MiB grayscale / <= 64 MiB resize staging).
+const MAX_SMALL_ZOOM_PIXELS: usize = 4_000_000;
 
 // DBNet post-processing thresholds matching `waraqa.book.text_lines.DBSettings`.
 const LONG_SIDE: usize = 960;
@@ -106,19 +108,20 @@ impl LineDetector {
 
 fn prepare_small_image(gray: &GrayImage) -> Result<(GrayImage, f32, f32)> {
     let padded = pad_replicate(gray, MARGIN)?;
-    let scale = if (padded.width() as usize) >= LONG_SIDE {
-        // `preprocess_db` downscales widths >= LONG_SIDE back to LONG_SIDE, cancelling any zoom.
-        1.0
-    } else {
-        (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM)
-    };
+    let scale = (SMALL as f32 / padded.height() as f32).clamp(1.0, MAX_ZOOM);
     if scale > 1.0 {
         let bw = ((padded.width() as f32 * scale).round() as usize).max(1);
         let bh = ((padded.height() as f32 * scale).round() as usize).max(1);
-        if bw.checked_mul(bh).is_none_or(|p| p > MAX_IMAGE_PIXELS) {
-            return Err(Error::InvalidInput(format!(
-                "zoomed image dimensions {bw}x{bh} exceed pixel budget {MAX_IMAGE_PIXELS}"
-            )));
+        // Only skip small-image zoom when the actual zoomed image or its resize staging buffer
+        // would exceed the bounded memory budget (preserving zoom for wide short strips like 1800x42).
+        let fits_budget = bw
+            .checked_mul(bh)
+            .is_some_and(|px| px <= MAX_SMALL_ZOOM_PIXELS)
+            && (padded.width() as usize)
+                .checked_mul(bh)
+                .is_some_and(|px| px <= MAX_SMALL_ZOOM_PIXELS);
+        if !fits_budget {
+            return Ok((padded, 1.0, 1.0));
         }
         let sx = bw as f32 / padded.width() as f32;
         let sy = bh as f32 / padded.height() as f32;
@@ -584,6 +587,13 @@ mod tests {
 
     #[test]
     fn extreme_wide_strip_does_not_zoom_or_oom_in_detector_preprocessing() {
+        // Wide short strip within memory budget (1800x42) must still zoom up to SMALL height.
+        let wide_short = GrayImage::from_pixel(1_800, 42, Luma([255]));
+        let (zoomed, zsx, zsy) = prepare_small_image(&wide_short).unwrap();
+        assert_eq!(zoomed.height(), SMALL as u32);
+        assert!(zsx > 2.5 && zsy > 2.5);
+
+        // Pathological 2_000_000x2 strip exceeds zoom budget and falls back cleanly without OOM.
         let wide = GrayImage::from_pixel(2_000_000, 2, Luma([255]));
         let (prepared, sx, sy) = prepare_small_image(&wide).unwrap();
         assert!((sx - 1.0).abs() < 1e-6 && (sy - 1.0).abs() < 1e-6);
