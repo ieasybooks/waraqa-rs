@@ -91,42 +91,62 @@ fn find_in_ld_library_path(ld_library_path: Option<&OsStr>, library_name: &str) 
 }
 
 #[cfg(target_os = "linux")]
-fn proc_maps_pathname(line: &str) -> Option<&str> {
-    let mut rest = line;
-    for _ in 0..5 {
-        rest = rest.trim_start();
-        let end = rest.find(char::is_whitespace)?;
-        rest = &rest[end..];
+fn trim_ascii_start(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
     }
-    let path = rest.trim_start();
-    if path.is_empty() || path.starts_with('[') {
-        return None;
-    }
-    Some(path.strip_suffix(" (deleted)").unwrap_or(path))
+    bytes
 }
 
 #[cfg(target_os = "linux")]
-fn find_loaded_library_in_proc_maps(maps: &str, library_name: &str) -> Option<PathBuf> {
+fn proc_maps_pathname(line: &[u8]) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut rest = line.strip_suffix(b"\r").unwrap_or(line);
+    for _ in 0..5 {
+        rest = trim_ascii_start(rest);
+        let end = rest.iter().position(u8::is_ascii_whitespace)?;
+        rest = &rest[end..];
+    }
+    let path = trim_ascii_start(rest);
+    if path.is_empty() || path.starts_with(b"[") {
+        return None;
+    }
+    let path = path.strip_suffix(b" (deleted)").unwrap_or(path);
+    Some(PathBuf::from(OsString::from_vec(path.to_vec())))
+}
+
+#[cfg(target_os = "linux")]
+fn find_loaded_library_in_proc_maps(maps: &[u8], library_name: &str) -> Option<PathBuf> {
     let versioned_prefix = format!("{library_name}.");
-    for line in maps.lines() {
-        let Some(path_str) = proc_maps_pathname(line) else {
+    for line in maps.split(|&b| b == b'\n') {
+        let Some(path) = proc_maps_pathname(line) else {
             continue;
         };
-        let path = Path::new(path_str);
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
         if name == library_name || name.starts_with(&versioned_prefix) {
-            return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+            return Some(path.canonicalize().unwrap_or(path));
         }
     }
     None
 }
 
 #[cfg(target_os = "linux")]
-fn find_mapping_for_addr_in_proc_maps(maps: &str, addr: usize) -> Option<PathBuf> {
-    for line in maps.lines() {
-        let Some(range) = line.split_whitespace().next() else {
+fn find_mapping_for_addr_in_proc_maps(maps: &[u8], addr: usize) -> Option<PathBuf> {
+    for line in maps.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii_start(line);
+        let range_end = trimmed
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(trimmed.len());
+        let Ok(range) = std::str::from_utf8(&trimmed[..range_end]) else {
             continue;
         };
         let Some((start_hex, end_hex)) = range.split_once('-') else {
@@ -139,8 +159,8 @@ fn find_mapping_for_addr_in_proc_maps(maps: &str, addr: usize) -> Option<PathBuf
             continue;
         };
         if start <= addr && addr < end {
-            let path = Path::new(proc_maps_pathname(line)?);
-            return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+            let path = proc_maps_pathname(line)?;
+            return Some(path.canonicalize().unwrap_or(path));
         }
     }
     None
@@ -148,7 +168,7 @@ fn find_mapping_for_addr_in_proc_maps(maps: &str, addr: usize) -> Option<PathBuf
 
 #[cfg(target_os = "linux")]
 fn find_loaded_ort_library() -> Option<PathBuf> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let maps = std::fs::read("/proc/self/maps").ok()?;
     let api = ort::api();
     let api_addr = std::ptr::from_ref(api) as usize;
     let fn_addr = api.GetErrorCode as usize;
@@ -163,7 +183,7 @@ fn find_loaded_ort_library() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn find_loaded_library(library_name: &str) -> Option<PathBuf> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let maps = std::fs::read("/proc/self/maps").ok()?;
     find_loaded_library_in_proc_maps(&maps, library_name)
 }
 
@@ -291,24 +311,33 @@ mod tests {
              7f0000100000-7f0000200000 r-xp 00000000 08:01 12345 {}\n",
             real_lib.display()
         );
-        let via_maps = find_loaded_library_in_proc_maps(&maps, "libonnxruntime.so");
+        let via_maps = find_loaded_library_in_proc_maps(maps.as_bytes(), "libonnxruntime.so");
         assert_eq!(via_maps, Some(via_explicit));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn proc_maps_addr_lookup_resolves_custom_named_runtime_library() {
+    fn proc_maps_addr_lookup_resolves_custom_named_and_non_utf8_runtime_libraries() {
+        use std::os::unix::ffi::OsStrExt;
+
         let dir = tempfile::tempdir().unwrap();
         let custom_lib = dir.path().join("host-ort.so");
         std::fs::write(&custom_lib, b"elf").unwrap();
         let expected = custom_lib.canonicalize().unwrap();
 
-        let maps = format!(
-            "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n\
-             7f0000100000-7f0000200000 r-xp 00000000 08:01 12345 {}\n",
-            custom_lib.display()
-        );
-        // Filename-based search misses `host-ort.so`, while address lookup finds it exactly.
+        let non_utf8_lib = dir.path().join(OsStr::from_bytes(b"host-\xff.so"));
+        std::fs::write(&non_utf8_lib, b"elf").unwrap();
+        let expected_non_utf8 = non_utf8_lib.canonicalize().unwrap();
+
+        let mut maps = Vec::new();
+        maps.extend_from_slice(b"7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n");
+        maps.extend_from_slice(b"7f0000100000-7f0000200000 r-xp 00000000 08:01 12345 ");
+        maps.extend_from_slice(custom_lib.as_os_str().as_bytes());
+        maps.extend_from_slice(b"\n7f0000300000-7f0000400000 r-xp 00000000 08:01 12346 ");
+        maps.extend_from_slice(non_utf8_lib.as_os_str().as_bytes());
+        maps.push(b'\n');
+
+        // Filename-based search misses `host-ort.so`, while address lookup finds both UTF-8 and non-UTF-8 paths.
         assert_eq!(
             find_loaded_library_in_proc_maps(&maps, "libonnxruntime.so"),
             None
@@ -320,6 +349,10 @@ mod tests {
         assert_eq!(
             find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_001f_ffff),
             Some(expected)
+        );
+        assert_eq!(
+            find_mapping_for_addr_in_proc_maps(&maps, 0x7f00_0035_0000),
+            Some(expected_non_utf8)
         );
         // End address is exclusive, and anonymous mappings return None.
         assert_eq!(
