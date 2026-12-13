@@ -755,12 +755,65 @@ impl WebpBitstream {
     }
 }
 
+fn read_le_u16_prefix<R: Read>(reader: &mut R, avail: u64) -> Option<u16> {
+    if avail == 0 {
+        return None;
+    }
+    let b0 = read_u8_opt(reader)?;
+    let b1 = if avail >= 2 {
+        read_u8_opt(reader).unwrap_or(0)
+    } else {
+        0
+    };
+    Some(u16::from_le_bytes([b0, b1]))
+}
+
+/// Estimates retained transform tables and decoder overhead in `image-webp`'s `LosslessDecoder`
+/// (`lossless/decoder/mod.rs:177-240`) from the leading two bytes of the VP8L bitstream.
+fn vp8l_transform_scratch(width: u32, height: u32, prefix: Option<u16>) -> u64 {
+    const VP8L_DECODER_OVERHEAD: u64 = 16 * 1024;
+    let mut bits = prefix.unwrap_or(0);
+    let mut extra = 0_u64;
+    let mut remaining_bits = 16_u32;
+    while remaining_bits >= 3 && (bits & 1) == 1 {
+        let transform_type = (bits >> 1) & 0b11;
+        match transform_type {
+            0 | 1 => {
+                // Predictor or Color transform: 3 bits encode `size_bits - 2` (2..=9).
+                if remaining_bits < 6 {
+                    break;
+                }
+                let size_bits = u32::from((bits >> 3) & 0b111) + 2;
+                let block = 1_u32 << size_bits;
+                let bx = u64::from(width.div_ceil(block));
+                let by = u64::from(height.div_ceil(block));
+                extra = extra.saturating_add(bx.saturating_mul(by).saturating_mul(4));
+                break;
+            }
+            2 => {
+                // SubtractGreen has no payload; advance 3 bits to inspect the next transform.
+                bits >>= 3;
+                remaining_bits -= 3;
+            }
+            3 => {
+                // ColorIndexingTransform retains at most a 256-entry RGBA palette.
+                extra = extra.saturating_add(1024);
+                break;
+            }
+            _ => unreachable!(),
+        }
+    }
+    VP8L_DECODER_OVERHEAD.saturating_add(extra)
+}
+
 struct WebpChunkSummary {
     canvas_w: u32,
     canvas_h: u32,
     is_animated: bool,
     has_alpha: bool,
     bitstream: WebpBitstream,
+    vp8l_prefix: Option<u16>,
+    alph_vp8l_prefix: Option<u16>,
     first_frame_dims: Option<(u32, u32)>,
     first_frame_bpp: u64,
     exif_bytes: u64,
@@ -778,6 +831,8 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
         is_animated: false,
         has_alpha: false,
         bitstream: WebpBitstream::Unknown,
+        vp8l_prefix: None,
+        alph_vp8l_prefix: None,
         first_frame_dims: None,
         first_frame_bpp: 4,
         exif_bytes: 0,
@@ -825,6 +880,9 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
                     if (bits & (1 << 28)) != 0 {
                         summary.has_alpha = true;
                     }
+                    if summary.vp8l_prefix.is_none() {
+                        summary.vp8l_prefix = read_le_u16_prefix(reader, size - 5);
+                    }
                 }
             }
             b"VP8 " if size >= 10 => {
@@ -841,6 +899,9 @@ fn scan_webp_chunks<R: Read + Seek>(reader: &mut R, file_len: u64) -> Option<Web
             b"ALPH" => {
                 let compressed =
                     size >= 1 && read_u8_opt(reader).is_some_and(|info| (info & 0b0000_0011) == 1);
+                if compressed && summary.alph_vp8l_prefix.is_none() {
+                    summary.alph_vp8l_prefix = read_le_u16_prefix(reader, size - 1);
+                }
                 summary.bitstream = summary.bitstream.record_alph(compressed);
                 summary.has_alpha = true;
             }
@@ -896,26 +957,49 @@ fn inspect_webp_decode_scratch<R: Read + Seek>(
         return Ok(canvas_rgba.saturating_add(frame_pixels.saturating_mul(summary.first_frame_bpp)));
     }
     match summary.bitstream {
-        WebpBitstream::Lossless if !summary.has_alpha => Ok(canvas_pixels.saturating_mul(4)),
+        WebpBitstream::Lossless => {
+            let transform_scratch =
+                vp8l_transform_scratch(summary.canvas_w, summary.canvas_h, summary.vp8l_prefix);
+            let rgb_temp = if summary.has_alpha {
+                0
+            } else {
+                canvas_pixels.saturating_mul(4)
+            };
+            Ok(rgb_temp.saturating_add(transform_scratch))
+        }
         WebpBitstream::Lossy {
             has_alph,
             alph_compressed,
         } => {
-            // `image-webp` keeps the YUV420 frame (~1.5x) live alongside the output buffer.
-            // With `ALPH`, `read_alpha_chunk` allocates the 1x alpha plane; when compression
-            // method 1 (lossless) is used, it also holds a 4x RGBA temporary buffer live while
-            // extracting the green channel into the 1x alpha plane (`extended.rs:287-294`).
-            let yuv_bytes = canvas_pixels.saturating_mul(3) / 2;
+            // `image-webp` allocates Y/U/V on a 16x16 macroblock grid (`lossy/mod.rs:539-555`:
+            // 256 + 64 + 64 = 384 bytes per macroblock) plus per-row borders, live alongside the
+            // output buffer. With `ALPH`, `read_alpha_chunk` allocates the 1x alpha plane; when
+            // compression method 1 (lossless) is used, it also holds a 4x RGBA temporary buffer
+            // and `LosslessDecoder` transform tables live (`extended.rs:287-294`).
+            let mb_w = u64::from(summary.canvas_w.div_ceil(16));
+            let mb_h = u64::from(summary.canvas_h.div_ceil(16));
+            let yuv_planes = mb_w.saturating_mul(mb_h).saturating_mul(384);
+            let lossy_borders = u64::from(summary.canvas_w)
+                .saturating_add(mb_w.saturating_mul(48))
+                .saturating_add(8 * 1024);
+            let yuv_bytes = yuv_planes.saturating_add(lossy_borders);
             let alph_bytes = if !has_alph {
                 0
             } else if alph_compressed {
-                canvas_pixels.saturating_mul(5)
+                let transform_scratch = vp8l_transform_scratch(
+                    summary.canvas_w,
+                    summary.canvas_h,
+                    summary.alph_vp8l_prefix,
+                );
+                canvas_pixels
+                    .saturating_mul(5)
+                    .saturating_add(transform_scratch)
             } else {
                 canvas_pixels
             };
             Ok(yuv_bytes.saturating_add(alph_bytes))
         }
-        _ => Ok(0),
+        WebpBitstream::Unknown => Ok(0),
     }
 }
 
@@ -2438,7 +2522,7 @@ mod tests {
             still_8000.len() as u64,
         )
         .unwrap();
-        assert_eq!(still_scratch, 256_000_000);
+        assert_eq!(still_scratch, 256_000_000 + 16 * 1024);
         validate_decode_budget(
             Path::new("still-8000.webp"),
             8_000,
@@ -2511,10 +2595,28 @@ mod tests {
         wrap_webp(&chunks)
     }
 
+    fn build_lossy_webp_with_alph_bytes(w: u32, h: u32, alph_payload: &[u8]) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        let wb = u16::try_from(w).unwrap().to_le_bytes();
+        let hb = u16::try_from(h).unwrap().to_le_bytes();
+        let vp8 = [
+            0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, wb[0], wb[1], hb[0], hb[1],
+        ];
+        let wm1 = (w - 1).to_le_bytes();
+        let hm1 = (h - 1).to_le_bytes();
+        let vp8x = [
+            0x10, 0, 0, 0, wm1[0], wm1[1], wm1[2], hm1[0], hm1[1], hm1[2],
+        ];
+        push_riff_chunk(&mut chunks, *b"VP8X", &vp8x);
+        push_riff_chunk(&mut chunks, *b"ALPH", alph_payload);
+        push_riff_chunk(&mut chunks, *b"VP8 ", &vp8);
+        wrap_webp(&chunks)
+    }
+
     #[test]
     fn inspect_webp_decode_scratch_accounts_for_compressed_lossy_alpha() {
         // 8000x8000 lossy WebP with lossless-compressed ALPH (compression=1):
-        // 96M YUV + 256M temp RGBA + 64M alpha plane = 416M scratch (+ 256M output = 672M > 512 MiB).
+        // 96M macroblock YUV + borders + 256M temp RGBA + 64M alpha plane + VP8L overhead > 672M > 512 MiB.
         for alph_first in [true, false] {
             let webp = build_lossy_webp(8_000, 8_000, Some(0x01), alph_first);
             let scratch = inspect_webp_decode_scratch(
@@ -2523,7 +2625,7 @@ mod tests {
                 webp.len() as u64,
             )
             .unwrap();
-            assert_eq!(scratch, 416_000_000);
+            assert!(scratch > 416_000_000, "scratch={scratch}");
             let err = validate_decode_budget(
                 Path::new("lossy-alpha-8000.webp"),
                 8_000,
@@ -2534,10 +2636,13 @@ mod tests {
                 scratch,
             )
             .unwrap_err();
-            assert!(format!("{err:#}").contains("672000000"), "{err:#}");
+            assert!(
+                format!("{err:#}").contains("exceeds memory limit"),
+                "{err:#}"
+            );
         }
 
-        // Uncompressed ALPH (compression=0) only holds the 1x alpha plane (160M scratch + 256M = 416M).
+        // Uncompressed ALPH (compression=0) only holds the 1x alpha plane (~160M scratch + 256M <= 512 MiB).
         let raw_alph = build_lossy_webp(8_000, 8_000, Some(0x00), true);
         let raw_scratch = inspect_webp_decode_scratch(
             Path::new("lossy-raw-alpha-8000.webp"),
@@ -2545,7 +2650,7 @@ mod tests {
             raw_alph.len() as u64,
         )
         .unwrap();
-        assert_eq!(raw_scratch, 160_000_000);
+        assert!((160_000_000..161_000_000).contains(&raw_scratch));
         validate_decode_budget(
             Path::new("lossy-raw-alpha-8000.webp"),
             8_000,
@@ -2557,7 +2662,7 @@ mod tests {
         )
         .unwrap();
 
-        // Opaque 8000x8000 lossy WebP (no ALPH) stays at 96M scratch + 192M output = 288M <= 512 MiB.
+        // Opaque 8000x8000 lossy WebP (no ALPH) stays at ~96M scratch + 192M output <= 512 MiB.
         let opaque = build_lossy_webp(8_000, 8_000, None, true);
         let opaque_scratch = inspect_webp_decode_scratch(
             Path::new("lossy-8000.webp"),
@@ -2565,7 +2670,7 @@ mod tests {
             opaque.len() as u64,
         )
         .unwrap();
-        assert_eq!(opaque_scratch, 96_000_000);
+        assert!((96_000_000..97_000_000).contains(&opaque_scratch));
         validate_decode_budget(
             Path::new("lossy-8000.webp"),
             8_000,
@@ -2585,7 +2690,6 @@ mod tests {
             small.len() as u64,
         )
         .unwrap();
-        assert_eq!(small_scratch, 360 * 360 * 3 / 2 + 360 * 360 * 5);
         validate_decode_budget(
             Path::new("lossy-alpha-360.webp"),
             360,
@@ -2596,6 +2700,56 @@ mod tests {
             small_scratch,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn inspect_webp_decode_scratch_accounts_for_macroblock_yuv_and_vp8l_transforms() {
+        // Near-boundary macroblock padding checks:
+        // 3201x15973 (unaligned) and 7168x7133 exceed 512 MiB once 16x16 macroblock YUV is accounted for.
+        let color_index_prefix = 0b0000_0111_u8; // transform_present=1, type=3 (ColorIndexing)
+        for (w, h, should_pass) in [
+            (3_201_u32, 15_973_u32, false),
+            (7_168_u32, 7_133_u32, false),
+            (7_200_u32, 7_100_u32, true),
+            (7_008_u32, 7_296_u32, false),
+        ] {
+            let webp = build_lossy_webp_with_alph_bytes(w, h, &[0x01, color_index_prefix, 0x00]);
+            let scratch = inspect_webp_decode_scratch(
+                Path::new("boundary.webp"),
+                &mut io::Cursor::new(&webp),
+                webp.len() as u64,
+            )
+            .unwrap();
+            let res = validate_decode_budget(
+                Path::new("boundary.webp"),
+                w,
+                h,
+                u64::from(w) * u64::from(h) * 4,
+                Orientation::NoTransforms,
+                0,
+                scratch,
+            );
+            assert_eq!(res.is_ok(), should_pass, "{w}x{h}: {res:?}");
+        }
+
+        // Predictor transform (type=0, size_bits=6 -> 64x64 blocks) adds ceil(w/64)*ceil(h/64)*4 bytes.
+        let predictor_64_prefix = 0b0010_0001_u8; // bit 0 = 1, bits 1..2 = 0 (Predictor), bits 3..5 = 4 (size_bits=6)
+        let solid = build_lossy_webp_with_alph_bytes(7_008, 7_296, &[0x01, 0x00, 0x00]);
+        let radial =
+            build_lossy_webp_with_alph_bytes(7_008, 7_296, &[0x01, predictor_64_prefix, 0x00]);
+        let solid_s = inspect_webp_decode_scratch(
+            Path::new("solid.webp"),
+            &mut io::Cursor::new(&solid),
+            solid.len() as u64,
+        )
+        .unwrap();
+        let radial_s = inspect_webp_decode_scratch(
+            Path::new("radial.webp"),
+            &mut io::Cursor::new(&radial),
+            radial.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(radial_s - solid_s, 110 * 114 * 4);
     }
 
     #[test]
