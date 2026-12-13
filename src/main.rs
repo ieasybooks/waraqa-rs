@@ -188,11 +188,22 @@ const MAX_DECODE_SIDE: u32 = 65_536;
 const MAX_DECODE_PIXELS: u64 = 64_000_000;
 const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
+fn orientation_requires_copy(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
 fn validate_decode_budget(
     path: &Path,
     width: u32,
     height: u32,
     total_bytes: u64,
+    orientation: Orientation,
 ) -> anyhow::Result<()> {
     if width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE {
         bail!(
@@ -213,6 +224,15 @@ fn validate_decode_budget(
             path.display()
         );
     }
+    if orientation_requires_copy(orientation) {
+        let peak_bytes = total_bytes.saturating_mul(2);
+        if peak_bytes > MAX_DECODE_BYTES {
+            bail!(
+                "image {} EXIF orientation {orientation:?} requires {peak_bytes} bytes ({width}x{height}), exceeding memory limit of {MAX_DECODE_BYTES} bytes",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -220,17 +240,18 @@ fn reserve_decoder_limits(
     path: &Path,
     decoder: &mut impl ImageDecoder,
     limits: &mut Limits,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Orientation> {
     let (width, height) = decoder.dimensions();
     let total_bytes = decoder.total_bytes();
-    validate_decode_budget(path, width, height, total_bytes)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    validate_decode_budget(path, width, height, total_bytes, orientation)?;
     limits
         .reserve(total_bytes)
         .with_context(|| format!("reserving decode buffer for {}", path.display()))?;
     decoder
         .set_limits(limits.clone())
         .with_context(|| format!("applying decode limits to {}", path.display()))?;
-    Ok(())
+    Ok(orientation)
 }
 
 fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
@@ -246,8 +267,7 @@ fn open_image_oriented(path: &Path) -> anyhow::Result<DynamicImage> {
     let mut decoder = reader
         .into_decoder()
         .with_context(|| format!("decoding image {}", path.display()))?;
-    reserve_decoder_limits(path, &mut decoder, &mut limits)?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let orientation = reserve_decoder_limits(path, &mut decoder, &mut limits)?;
     let mut img = DynamicImage::from_decoder(decoder)
         .with_context(|| format!("reading pixels of {}", path.display()))?;
     img.apply_orientation(orientation);
@@ -657,10 +677,89 @@ mod tests {
 
         // Byte budget also rejects 16-bit RGBA images whose pixel count is below 64M but > 512 MiB.
         assert!(
-            validate_decode_budget(Path::new("big.png"), 8_000, 8_000, 600 * 1024 * 1024).is_err()
+            validate_decode_budget(
+                Path::new("big.png"),
+                8_000,
+                8_000,
+                600 * 1024 * 1024,
+                Orientation::NoTransforms,
+            )
+            .is_err()
         );
-        assert!(validate_decode_budget(Path::new("wide.png"), 70_000, 1, 70_000).is_err());
-        validate_decode_budget(Path::new("normal.png"), 4_000, 3_000, 36_000_000).unwrap();
+        assert!(
+            validate_decode_budget(
+                Path::new("wide.png"),
+                70_000,
+                1,
+                70_000,
+                Orientation::NoTransforms,
+            )
+            .is_err()
+        );
+        validate_decode_budget(
+            Path::new("normal.png"),
+            4_000,
+            3_000,
+            36_000_000,
+            Orientation::NoTransforms,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn validate_decode_budget_accounts_for_full_copy_exif_rotations() {
+        // 20,000 x 2,800 RGB16 = 336,000,000 bytes: fits alone or with in-place transforms,
+        // but 90°/270° EXIF transforms allocate a second 336 MB buffer (672 MB > 512 MiB).
+        for in_place in [
+            Orientation::NoTransforms,
+            Orientation::Rotate180,
+            Orientation::FlipHorizontal,
+            Orientation::FlipVertical,
+        ] {
+            validate_decode_budget(
+                Path::new("wide16.png"),
+                20_000,
+                2_800,
+                336_000_000,
+                in_place,
+            )
+            .unwrap();
+        }
+        for allocating in [
+            Orientation::Rotate90,
+            Orientation::Rotate270,
+            Orientation::Rotate90FlipH,
+            Orientation::Rotate270FlipH,
+        ] {
+            let err = validate_decode_budget(
+                Path::new("wide16.png"),
+                20_000,
+                2_800,
+                336_000_000,
+                allocating,
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("EXIF orientation"), "{err:#}");
+        }
+        // Boundary: exactly half of MAX_DECODE_BYTES passes Rotate90; +1 byte fails.
+        validate_decode_budget(
+            Path::new("half.png"),
+            8_000,
+            4_096,
+            MAX_DECODE_BYTES / 2,
+            Orientation::Rotate90,
+        )
+        .unwrap();
+        assert!(
+            validate_decode_budget(
+                Path::new("over_half.png"),
+                8_000,
+                4_096,
+                MAX_DECODE_BYTES / 2 + 1,
+                Orientation::Rotate90,
+            )
+            .is_err()
+        );
     }
 
     #[test]
