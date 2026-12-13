@@ -3,6 +3,7 @@
 //! Multi-model host binaries can initialize one shared [`ort::environment::Environment`]
 //! and pass it to [`crate::Waraqa::load_with_environment`].
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -53,8 +54,74 @@ pub(crate) fn environment(runtime_path: Option<&Path>) -> Result<Environment> {
         .map_err(inference_error)?
         .build()
         .map_err(inference_error)?;
-    *loaded = Some((requested, env.clone()));
+    let identity = canonical_loaded_identity(requested, &library_name);
+    *loaded = Some((identity, env.clone()));
     Ok(env)
+}
+
+fn canonical_loaded_identity(requested: PathBuf, library_name: &str) -> PathBuf {
+    if requested.is_absolute() {
+        return requested.canonicalize().unwrap_or(requested);
+    }
+    find_loaded_library(library_name).unwrap_or(requested)
+}
+
+fn find_in_ld_library_path(ld_library_path: Option<&OsStr>, library_name: &str) -> Option<PathBuf> {
+    let raw = ld_library_path?;
+    for dir in std::env::split_paths(raw) {
+        let search_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir.as_path()
+        };
+        let candidate = search_dir.join(library_name);
+        if candidate.is_file() {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    None
+}
+
+fn proc_maps_pathname(line: &str) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace)?;
+        rest = &rest[end..];
+    }
+    let path = rest.trim_start();
+    if path.is_empty() || path.starts_with('[') {
+        return None;
+    }
+    Some(path.strip_suffix(" (deleted)").unwrap_or(path))
+}
+
+fn find_loaded_library_in_proc_maps(maps: &str, library_name: &str) -> Option<PathBuf> {
+    let versioned_prefix = format!("{library_name}.");
+    for line in maps.lines() {
+        let Some(path_str) = proc_maps_pathname(line) else {
+            continue;
+        };
+        let path = Path::new(path_str);
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if name == library_name || name.starts_with(&versioned_prefix) {
+            return Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_loaded_library(library_name: &str) -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    find_loaded_library_in_proc_maps(&maps, library_name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_loaded_library(_library_name: &str) -> Option<PathBuf> {
+    None
 }
 
 fn resolve_runtime_path(requested: Option<PathBuf>, library_name: &str) -> Result<PathBuf> {
@@ -73,6 +140,14 @@ fn resolve_runtime_path(requested: Option<PathBuf>, library_name: &str) -> Resul
         return Err(inference_error(format!(
             "place {library_name} beside the executable, or supply an explicit path via load_with_runtime / ORT_DYLIB_PATH"
         )));
+    }
+    if let Some(found) =
+        find_in_ld_library_path(std::env::var_os("LD_LIBRARY_PATH").as_deref(), library_name)
+    {
+        return Ok(found);
+    }
+    if let Some(loaded) = find_loaded_library(library_name) {
+        return Ok(loaded);
     }
     Ok(library_name.into())
 }
@@ -117,4 +192,44 @@ pub(crate) fn build_session(
         .map_err(inference_error)?
         .commit_from_file(path)
         .map_err(inference_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ld_library_path_and_explicit_path_resolve_to_identical_canonical_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("lib dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_lib = real_dir.join("libonnxruntime.so.1.31.0");
+        std::fs::write(&real_lib, b"elf").unwrap();
+
+        #[cfg(unix)]
+        let linked = {
+            let link = real_dir.join("libonnxruntime.so");
+            std::os::unix::fs::symlink(&real_lib, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let linked = {
+            let copy = real_dir.join("libonnxruntime.so");
+            std::fs::write(&copy, b"elf").unwrap();
+            copy
+        };
+
+        let ld_value = std::env::join_paths([dir.path().join("missing"), real_dir]).unwrap();
+        let via_ld = find_in_ld_library_path(Some(ld_value.as_os_str()), "libonnxruntime.so");
+        let via_explicit = resolve_runtime_path(Some(linked.clone()), "libonnxruntime.so").unwrap();
+        assert_eq!(via_ld, Some(via_explicit.clone()));
+
+        let maps = format!(
+            "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n\
+             7f0000100000-7f0000200000 r-xp 00000000 08:01 12345 {}\n",
+            real_lib.display()
+        );
+        let via_maps = find_loaded_library_in_proc_maps(&maps, "libonnxruntime.so");
+        assert_eq!(via_maps, Some(via_explicit));
+    }
 }
