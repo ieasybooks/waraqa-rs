@@ -226,82 +226,170 @@ fn stretch_in_place(gray: &mut GrayImage, lo: f32, hi: f32) {
     }
 }
 
+/// Maximum radius for direct full-resolution elliptical morphology (`min(w, h) <= 387`).
+const MAX_EXACT_ELLIPSE_RADIUS: usize = 64;
+
 #[derive(Clone, Copy)]
 enum MorphOp {
     Dilate,
     Erode,
 }
 
+impl MorphOp {
+    #[inline]
+    fn combine(self, a: u8, b: u8) -> u8 {
+        match self {
+            Self::Dilate => a.max(b),
+            Self::Erode => a.min(b),
+        }
+    }
+
+    #[inline]
+    const fn identity(self) -> u8 {
+        match self {
+            Self::Dilate => 0,
+            Self::Erode => 255,
+        }
+    }
+}
+
 fn estimate_paper(gray: &GrayImage) -> GrayImage {
-    let (w, h) = gray.dimensions();
-    let k = ((w.min(h) as usize / 3) | 1).max(3);
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    let k = ((w.min(h) / 3) | 1).max(3);
     let radius = k / 2;
-    let dilated = morph_separable(gray, radius, MorphOp::Dilate);
-    let closed = morph_separable(&dilated, radius, MorphOp::Erode);
-    box_blur(&closed, radius)
+    if radius <= MAX_EXACT_ELLIPSE_RADIUS {
+        let dilated = morph_ellipse(gray, radius, MorphOp::Dilate);
+        let closed = morph_ellipse(&dilated, radius, MorphOp::Erode);
+        return box_blur(&closed, radius);
+    }
+    // For very large pages passed to line/contrast normalization, estimate the smooth
+    // low-frequency paper background at reduced resolution with exact elliptical closing.
+    let divisor = radius.div_ceil(MAX_EXACT_ELLIPSE_RADIUS);
+    let sw = (w / divisor).max(8);
+    let sh = (h / divisor).max(8);
+    let small = resize_area_gray(gray, sw, sh);
+    let sk = ((sw.min(sh) / 3) | 1).max(3);
+    let sr = sk / 2;
+    let dilated = morph_ellipse(&small, sr, MorphOp::Dilate);
+    let closed = morph_ellipse(&dilated, sr, MorphOp::Erode);
+    let blurred = box_blur(&closed, sr);
+    resize_gray_bounded(&blurred, w, h, FilterType::Triangle)
 }
 
-fn morph_1d(
-    len: usize,
-    radius: usize,
-    op: MorphOp,
-    deque: &mut VecDeque<(usize, u8)>,
-    mut read: impl FnMut(usize) -> u8,
-    mut write: impl FnMut(usize, u8),
-) {
-    deque.clear();
-    let total = len + 2 * radius;
-    for step in 0..total {
-        let idx = step.saturating_sub(radius).min(len - 1);
-        let val = read(idx);
-        while let Some(&(_, back)) = deque.back() {
-            let dominated = match op {
-                MorphOp::Dilate => back <= val,
-                MorphOp::Erode => back >= val,
-            };
-            if dominated {
-                deque.pop_back();
-            } else {
-                break;
+/// Half-widths `dx` for each vertical offset `abs_dy in 0..=radius`, matching
+/// `cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))`.
+fn ellipse_half_widths(radius: usize) -> Vec<usize> {
+    let rf = radius as f64;
+    let r2 = rf * rf;
+    let inv_r2 = if radius > 0 { 1.0 / r2 } else { 0.0 };
+    (0..=radius)
+        .map(|abs_dy| {
+            let dy = abs_dy as f64;
+            (rf * ((r2 - dy * dy).max(0.0) * inv_r2).sqrt()).round_ties_even() as usize
+        })
+        .collect()
+}
+
+fn fold_row(dst: &mut [u8], src: &[u8], op: MorphOp) {
+    match op {
+        MorphOp::Dilate => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = (*d).max(s);
             }
         }
-        deque.push_back((step, val));
-        if step >= 2 * radius {
-            let out_idx = step - 2 * radius;
-            while let Some(&(front_idx, _)) = deque.front() {
-                if front_idx < out_idx {
-                    deque.pop_front();
-                } else {
-                    break;
-                }
+        MorphOp::Erode => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = (*d).min(s);
             }
-            write(out_idx, deque.front().map_or(val, |&(_, v)| v));
         }
     }
 }
 
-fn morph_separable(src: &GrayImage, radius: usize, op: MorphOp) -> GrayImage {
+/// Exact 2D morphological dilation or erosion with an `OpenCV` `MORPH_ELLIPSE` kernel.
+///
+/// Uses a per-row 1D sparse table (L1-resident) to evaluate each elliptical row span in `O(1)`
+/// per pixel and folds row-major slices into the output buffer.
+fn morph_ellipse(src: &GrayImage, radius: usize, op: MorphOp) -> GrayImage {
     let (w, h) = (src.width() as usize, src.height() as usize);
-    let raw = src.as_raw();
-    let mut tmp = vec![0_u8; w * h];
-    let mut deque: VecDeque<(usize, u8)> = VecDeque::with_capacity(2 * radius + 2);
-
-    for y in 0..h {
-        let row = &raw[y * w..(y + 1) * w];
-        let out = &mut tmp[y * w..(y + 1) * w];
-        morph_1d(w, radius, op, &mut deque, |x| row[x], |x, v| out[x] = v);
+    if w == 0 || h == 0 || radius == 0 {
+        return src.clone();
     }
+    let half_widths = ellipse_half_widths(radius);
+    let max_win = w.min(2 * radius + 1).max(1);
+    let levels = max_win.bit_width() as usize;
 
-    let mut dst = vec![0_u8; w * h];
-    for x in 0..w {
-        morph_1d(
-            h,
-            radius,
-            op,
-            &mut deque,
-            |y| tmp[y * w + x],
-            |y, v| dst[y * w + x] = v,
-        );
+    let raw = src.as_raw();
+    let mut st = vec![0_u8; levels * w];
+    let mut hval = vec![0_u8; w];
+    let mut dst = vec![op.identity(); w * h];
+
+    for sy in 0..h {
+        let src_row = &raw[sy * w..(sy + 1) * w];
+        st[..w].copy_from_slice(src_row);
+        for lvl in 1..levels {
+            let step = 1_usize << (lvl - 1);
+            let span = step << 1;
+            let prev_off = (lvl - 1) * w;
+            let curr_off = lvl * w;
+            let limit = w + 1 - span;
+            for x in 0..limit {
+                st[curr_off + x] = op.combine(st[prev_off + x], st[prev_off + x + step]);
+            }
+        }
+
+        for (abs_dy, &dx) in half_widths.iter().enumerate() {
+            let has_up = sy >= abs_dy;
+            let has_down = abs_dy > 0 && sy + abs_dy < h;
+            if !has_up && !has_down {
+                continue;
+            }
+            let horiz: &[u8] = if dx == 0 {
+                &st[..w]
+            } else {
+                let left_end = dx.min(w);
+                let right_start = w.saturating_sub(dx).max(left_end);
+                for (x, slot) in hval.iter_mut().enumerate().take(left_end) {
+                    let x1 = (x + dx).min(w - 1);
+                    let win = x1 + 1;
+                    let lvl = win.ilog2() as usize;
+                    let shift = win - (1_usize << lvl);
+                    let base = lvl * w;
+                    *slot = op.combine(st[base], st[base + shift]);
+                }
+                if left_end < right_start {
+                    let win = 2 * dx + 1;
+                    let lvl = win.ilog2() as usize;
+                    let shift = win - (1_usize << lvl);
+                    let row_st = &st[lvl * w..(lvl + 1) * w];
+                    let count = right_start - left_end;
+                    for ((slot, &a), &b) in hval[left_end..right_start]
+                        .iter_mut()
+                        .zip(&row_st[..count])
+                        .zip(&row_st[shift..shift + count])
+                    {
+                        *slot = op.combine(a, b);
+                    }
+                }
+                for (x, slot) in hval.iter_mut().enumerate().skip(right_start) {
+                    let x0 = x - dx;
+                    let win = w - x0;
+                    let lvl = win.ilog2() as usize;
+                    let shift = win - (1_usize << lvl);
+                    let base = lvl * w;
+                    *slot = op.combine(st[base + x0], st[base + x0 + shift]);
+                }
+                &hval
+            };
+
+            if has_up {
+                let ty = sy - abs_dy;
+                fold_row(&mut dst[ty * w..(ty + 1) * w], horiz, op);
+            }
+            if has_down {
+                let ty = sy + abs_dy;
+                fold_row(&mut dst[ty * w..(ty + 1) * w], horiz, op);
+            }
+        }
     }
 
     GrayImage::from_raw(w as u32, h as u32, dst).expect("matching buffer size")
@@ -1382,5 +1470,72 @@ mod tests {
         let wide_strip = GrayImage::from_pixel(2_000_000, 1, Luma([128]));
         let (w, ink) = scale_to_height(&wide_strip, 64, 2048);
         assert_eq!((w, ink.len()), (2048, 2048 * 64));
+    }
+
+    #[test]
+    fn morph_ellipse_matches_exact_2d_elliptical_structuring_element() {
+        // Impulse at center (10, 10) dilated with radius 5 must form an ellipse, not a square:
+        // axial distance 5 is lit, diagonal corner (5, 5) at distance sqrt(50) > 5 stays 0.
+        let mut impulse = GrayImage::from_pixel(21, 21, Luma([0]));
+        impulse.put_pixel(10, 10, Luma([255]));
+        let dilated = morph_ellipse(&impulse, 5, MorphOp::Dilate);
+        assert_eq!(dilated.get_pixel(10, 5)[0], 255);
+        assert_eq!(dilated.get_pixel(5, 10)[0], 255);
+        assert_eq!(dilated.get_pixel(5, 5)[0], 0);
+        assert_eq!(dilated.get_pixel(15, 15)[0], 0);
+
+        // Compare sparse-table morph_ellipse pixel-for-pixel against direct 2D definition on a
+        // non-uniform pattern for both Dilate and Erode across edge and interior pixels.
+        let (w, h, r) = (37_usize, 29_usize, 6_usize);
+        let mut img = GrayImage::new(w as u32, h as u32);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 37 + y * 53 + (x ^ y) * 11) % 256) as u8;
+                img.put_pixel(x as u32, y as u32, Luma([v]));
+            }
+        }
+        let hw = ellipse_half_widths(r);
+        for op in [MorphOp::Dilate, MorphOp::Erode] {
+            let actual = morph_ellipse(&img, r, op);
+            for y in 0..h {
+                for x in 0..w {
+                    let mut expected = op.identity();
+                    for dy in -(r as isize)..=(r as isize) {
+                        let sy = y as isize + dy;
+                        if sy < 0 || sy >= h as isize {
+                            continue;
+                        }
+                        let dx_max = hw[dy.unsigned_abs()] as isize;
+                        for dx in -dx_max..=dx_max {
+                            let sx = x as isize + dx;
+                            if sx < 0 || sx >= w as isize {
+                                continue;
+                            }
+                            let px = img.get_pixel(sx as u32, sy as u32)[0];
+                            expected = op.combine(expected, px);
+                        }
+                    }
+                    assert_eq!(actual.get_pixel(x as u32, y as u32)[0], expected);
+                }
+            }
+        }
+
+        // Large-radius uneven-paper branch (> MAX_EXACT_ELLIPSE_RADIUS) stays accurate & fast.
+        let mut large = GrayImage::new(420, 420);
+        for y in 0..420 {
+            for x in 0..420 {
+                let bg = (130 + x * 110 / 420) as u8;
+                let px = if (200..212).contains(&y) && (80..340).contains(&x) {
+                    15
+                } else {
+                    bg
+                };
+                large.put_pixel(x, y, Luma([px]));
+            }
+        }
+        let paper = estimate_paper(&large);
+        assert_eq!(paper.dimensions(), (420, 420));
+        // Paper estimate over the dark text stroke must recover the surrounding bright paper.
+        assert!(paper.get_pixel(210, 206)[0] > 160);
     }
 }
