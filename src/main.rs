@@ -481,14 +481,59 @@ struct JpegFrameInfo {
     components: Vec<(u8, u8)>,
 }
 
-fn scan_jpeg_headers<R: Read + Seek>(reader: &mut R) -> (Option<JpegFrameInfo>, Option<u8>) {
+struct JpegHeaderSummary {
+    sof: Option<JpegFrameInfo>,
+    first_sos_components: Option<u8>,
+    retained_metadata_bytes: u64,
+}
+
+fn parse_jpeg_sof<R: Read>(reader: &mut R, is_progressive: bool) -> Option<JpegFrameInfo> {
+    let length = read_u16_be_opt(reader)?;
+    if length < 8 {
+        return None;
+    }
+    let mut payload = vec![0u8; usize::from(length - 2)];
+    reader.read_exact(&mut payload).ok()?;
+    let height = u16::from_be_bytes([payload[1], payload[2]]);
+    let width = u16::from_be_bytes([payload[3], payload[4]]);
+    let num_components = payload[5];
+    if num_components == 0
+        || num_components > 4
+        || payload.len() != 6 + 3 * usize::from(num_components)
+    {
+        return None;
+    }
+    let mut components = Vec::with_capacity(usize::from(num_components));
+    for i in 0..usize::from(num_components) {
+        let hv = payload[6 + 3 * i + 1];
+        let h = hv >> 4;
+        let v = hv & 0x0f;
+        if h == 0 || v == 0 {
+            return None;
+        }
+        components.push((h, v));
+    }
+    Some(JpegFrameInfo {
+        is_progressive,
+        width: u32::from(width),
+        height: u32::from(height),
+        components,
+    })
+}
+
+fn scan_jpeg_headers<R: Read + Seek>(reader: &mut R) -> JpegHeaderSummary {
+    const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+
+    let mut summary = JpegHeaderSummary {
+        sof: None,
+        first_sos_components: None,
+        retained_metadata_bytes: 0,
+    };
     let mut soi = [0u8; 2];
     if reader.read_exact(&mut soi).is_err() || soi != [0xff, 0xd8] {
-        return (None, None);
+        return summary;
     }
 
-    let mut sof: Option<JpegFrameInfo> = None;
-    let mut first_sos_components: Option<u8> = None;
     let mut last_byte = 0u8;
 
     while let Some(mut m) = read_u8_opt(reader) {
@@ -513,46 +558,13 @@ fn scan_jpeg_headers<R: Read + Seek>(reader: &mut R) -> (Option<JpegFrameInfo>, 
             0x01 | 0xd0..=0xd8 => {}
             0xd9 => break,
             0xc0..=0xc2 => {
-                let Some(length) = read_u16_be_opt(reader) else {
+                if summary.sof.is_some() {
+                    break;
+                }
+                let Some(frame) = parse_jpeg_sof(reader, m == 0xc2) else {
                     break;
                 };
-                if length < 8 || sof.is_some() {
-                    break;
-                }
-                let mut payload = vec![0u8; usize::from(length - 2)];
-                if reader.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                let height = u16::from_be_bytes([payload[1], payload[2]]);
-                let width = u16::from_be_bytes([payload[3], payload[4]]);
-                let num_components = payload[5];
-                if num_components == 0
-                    || num_components > 4
-                    || payload.len() != 6 + 3 * usize::from(num_components)
-                {
-                    break;
-                }
-                let mut components = Vec::with_capacity(usize::from(num_components));
-                let mut valid = true;
-                for i in 0..usize::from(num_components) {
-                    let hv = payload[6 + 3 * i + 1];
-                    let h = hv >> 4;
-                    let v = hv & 0x0f;
-                    if h == 0 || v == 0 {
-                        valid = false;
-                        break;
-                    }
-                    components.push((h, v));
-                }
-                if !valid {
-                    break;
-                }
-                sof = Some(JpegFrameInfo {
-                    is_progressive: m == 0xc2,
-                    width: u32::from(width),
-                    height: u32::from(height),
-                    components,
-                });
+                summary.sof = Some(frame);
             }
             0xda => {
                 let Some(length) = read_u16_be_opt(reader) else {
@@ -561,8 +573,42 @@ fn scan_jpeg_headers<R: Read + Seek>(reader: &mut R) -> (Option<JpegFrameInfo>, 
                 if length < 3 {
                     break;
                 }
-                first_sos_components = read_u8_opt(reader);
+                summary.first_sos_components = read_u8_opt(reader);
                 break;
+            }
+            0xe1 | 0xe2 | 0xed => {
+                // `zune-jpeg` copies and retains APP1 (EXIF/XMP/Extended XMP), APP2
+                // (ICC_PROFILE/GainMap/MPF), and APP13 (IPTC) payloads throughout `decode_into`.
+                let Some(length) = read_u16_be_opt(reader) else {
+                    break;
+                };
+                if length < 2 {
+                    break;
+                }
+                let payload_len = u64::from(length - 2);
+                let mut skipped = 0u64;
+                if m == 0xe1 && payload_len >= EXT_XMP_PREFIX.len() as u64 {
+                    let mut prefix = [0u8; 35];
+                    if reader.read_exact(&mut prefix).is_err() {
+                        break;
+                    }
+                    skipped = 35;
+                    let mult = if prefix == EXT_XMP_PREFIX { 2 } else { 1 };
+                    summary.retained_metadata_bytes = summary
+                        .retained_metadata_bytes
+                        .saturating_add(payload_len.saturating_mul(mult));
+                } else {
+                    summary.retained_metadata_bytes =
+                        summary.retained_metadata_bytes.saturating_add(payload_len);
+                }
+                let remaining = payload_len.saturating_sub(skipped);
+                if remaining > 0
+                    && reader
+                        .seek(io::SeekFrom::Current(remaining as i64))
+                        .is_err()
+                {
+                    break;
+                }
             }
             _ => {
                 let Some(length) = read_u16_be_opt(reader) else {
@@ -581,7 +627,7 @@ fn scan_jpeg_headers<R: Read + Seek>(reader: &mut R) -> (Option<JpegFrameInfo>, 
         }
     }
 
-    (sof, first_sos_components)
+    summary
 }
 
 fn jpeg_scratch_bytes(frame: &JpegFrameInfo, first_sos_components: Option<u8>) -> u64 {
@@ -668,13 +714,14 @@ fn inspect_jpeg_decode_scratch<R: Read + Seek>(path: &Path, reader: &mut R) -> a
     reader
         .seek(io::SeekFrom::Start(0))
         .with_context(|| format!("rewinding JPEG {}", path.display()))?;
-    let (sof, first_sos_components) = scan_jpeg_headers(reader);
+    let summary = scan_jpeg_headers(reader);
     reader
         .seek(io::SeekFrom::Start(0))
         .with_context(|| format!("rewinding JPEG {}", path.display()))?;
-    Ok(sof
-        .as_ref()
-        .map_or(0, |frame| jpeg_scratch_bytes(frame, first_sos_components)))
+    let frame_scratch = summary.sof.as_ref().map_or(0, |frame| {
+        jpeg_scratch_bytes(frame, summary.first_sos_components)
+    });
+    Ok(frame_scratch.saturating_add(summary.retained_metadata_bytes))
 }
 
 fn validate_decode_budget(
@@ -1721,6 +1768,40 @@ mod tests {
             small_prog_scratch,
         )
         .unwrap();
+
+        // 7552x7552 progressive 4:4:4 RGB fits alone (171 MB output + 342 MB planes < 512 MiB),
+        // but adding a 15 MiB APP2 ICC profile pushes peak over 512 MiB when retained APP2 copies
+        // in `zune-jpeg` are accounted for.
+        let mut prog_icc = vec![0xff, 0xd8];
+        let mut remaining_icc = 15 * 1024 * 1024usize;
+        while remaining_icc > 0 {
+            let chunk = remaining_icc.min(60_000);
+            let seg_len = (chunk + 16) as u16;
+            prog_icc.extend_from_slice(&[0xff, 0xe2]);
+            prog_icc.extend_from_slice(&seg_len.to_be_bytes());
+            prog_icc.extend_from_slice(b"ICC_PROFILE\0\x01\xff");
+            prog_icc.resize(prog_icc.len() + chunk, 0);
+            remaining_icc -= chunk;
+        }
+        prog_icc.extend_from_slice(&minimal_jpeg_headers(0xc2, 7_552, 7_552, &[(1, 1); 3], 1)[2..]);
+        let prog_icc_scratch = inspect_jpeg_decode_scratch(
+            Path::new("prog-icc1-7552.jpg"),
+            &mut io::Cursor::new(&prog_icc),
+        )
+        .unwrap();
+        assert!(prog_icc_scratch > 342_196_224 + 15 * 1024 * 1024);
+        assert!(
+            validate_decode_budget(
+                Path::new("prog-icc1-7552.jpg"),
+                7_552,
+                7_552,
+                171_098_112,
+                Orientation::NoTransforms,
+                prog_icc.len() as u64,
+                prog_icc_scratch,
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
