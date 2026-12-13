@@ -1,5 +1,7 @@
 //! Image preprocessing matching Waraqa's training and Python inference pipelines.
 
+use std::borrow::Cow;
+
 use image::{DynamicImage, GrayImage, Luma, imageops::FilterType};
 
 use crate::error::{Error, Result};
@@ -94,6 +96,38 @@ fn rgba_u8_to_gray(r: u8, g: u8, b: u8, a: u8) -> u8 {
         composite_alpha_u8(g, a),
         composite_alpha_u8(b, a),
     )
+}
+
+pub(crate) fn to_gray_cow(image: &DynamicImage) -> Cow<'_, GrayImage> {
+    if let DynamicImage::ImageLuma8(g) = image {
+        let (width, height) = g.dimensions();
+        let expected = (width as usize).saturating_mul(height as usize);
+        if g.as_raw().len() == expected {
+            return Cow::Borrowed(g);
+        }
+    }
+    Cow::Owned(to_gray(image))
+}
+
+/// Convert a decoded image into the 8-bit grayscale representation used by Waraqa,
+/// consuming `image` so large color or 16-bit pixel buffers are released immediately.
+///
+/// Exact-sized [`DynamicImage::ImageLuma8`] buffers are returned without copying.
+pub fn into_grayscale(image: DynamicImage) -> GrayImage {
+    match image {
+        DynamicImage::ImageLuma8(g) => {
+            let (width, height) = g.dimensions();
+            let expected = (width as usize).saturating_mul(height as usize);
+            if g.as_raw().len() == expected {
+                return g;
+            }
+            let mut raw = g.into_raw();
+            raw.truncate(expected);
+            GrayImage::from_raw(width, height, raw)
+                .expect("truncated grayscale buffer matches dimensions")
+        }
+        other => to_gray(&other),
+    }
 }
 
 pub(crate) fn to_gray(image: &DynamicImage) -> GrayImage {
@@ -223,6 +257,7 @@ fn hist_nth(hist: &[usize; 256], mut target: usize) -> u8 {
     255
 }
 
+#[cfg(test)]
 pub(crate) fn normalize_contrast(gray: &GrayImage) -> GrayImage {
     normalize_contrast_owned(gray.clone())
 }
@@ -2102,5 +2137,43 @@ mod tests {
             with_strong.finish_split(None),
             without_strong.finish_split(None)
         );
+    }
+
+    #[test]
+    fn into_grayscale_and_to_gray_cow_avoid_copies_and_match_to_gray() {
+        // Exact-sized Luma8: `to_gray_cow` borrows without cloning and `into_grayscale` moves in place.
+        let exact = GrayImage::from_fn(16, 12, |x, y| Luma([((x * 13 + y * 7) % 256) as u8]));
+        let ptr = exact.as_raw().as_ptr();
+        let dyn_exact = DynamicImage::ImageLuma8(exact);
+        let borrowed = to_gray_cow(&dyn_exact);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_raw().as_ptr(), ptr);
+        let expected_bytes = to_gray(&dyn_exact).into_raw();
+        let moved = into_grayscale(dyn_exact);
+        assert_eq!(moved.as_raw().as_ptr(), ptr);
+        assert_eq!(moved.into_raw(), expected_bytes);
+
+        // Slack-padded Luma8 trims trailing bytes cleanly in both `to_gray_cow` and `into_grayscale`.
+        let mut padded_raw = vec![42_u8; 4 * 3];
+        padded_raw.extend_from_slice(&[99, 100, 101]);
+        let padded = DynamicImage::ImageLuma8(GrayImage::from_raw(4, 3, padded_raw).unwrap());
+        let expected_padded = to_gray(&padded);
+        assert_eq!(to_gray_cow(&padded).as_ref(), &expected_padded);
+        assert_eq!(into_grayscale(padded), expected_padded);
+
+        // 16-bit RGBA converts identically to `to_gray` and releases the large RGBA16 buffer.
+        let mut rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(10, 8);
+        for (x, y, px) in rgba16.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                (x * 5000) as u16,
+                (y * 7000) as u16,
+                ((x + y) * 3000) as u16,
+                if (x + y) % 2 == 0 { 65_535 } else { 32_768 },
+            ]);
+        }
+        let dyn_rgba16 = DynamicImage::ImageRgba16(rgba16);
+        let expected_rgba16 = to_gray(&dyn_rgba16);
+        assert_eq!(to_gray_cow(&dyn_rgba16).as_ref(), &expected_rgba16);
+        assert_eq!(into_grayscale(dyn_rgba16), expected_rgba16);
     }
 }

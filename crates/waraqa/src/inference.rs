@@ -15,8 +15,8 @@ use crate::error::{Error, Result};
 use crate::models::{LINES_FILE, Model};
 use crate::order::{Box2D, median_sorted, order_lines};
 use crate::preprocess::{
-    MIN_LINE_WIDTH, line_crop, normalize_contrast, normalize_contrast_owned,
-    prepare_line_crops_owned, scale_to_height, to_gray, validate_image_dimensions,
+    MIN_LINE_WIDTH, line_crop, normalize_contrast_owned, prepare_line_crops_owned, scale_to_height,
+    to_gray, to_gray_cow, validate_image_dimensions,
 };
 use crate::runtime;
 use crate::text_lines::LineDetector;
@@ -345,12 +345,12 @@ impl Waraqa {
     /// and recognize an entire scanned page.
     pub fn recognize_page(&mut self, image: &DynamicImage) -> Result<PageResult> {
         validate_image_dimensions(image.width(), image.height())?;
-        let gray = to_gray(image);
+        let gray = to_gray_cow(image);
         let (oriented, boxes, rotation) = if self.auto_orient {
-            self.auto_orient_page(&gray)?
+            self.auto_orient_page(gray)?
         } else {
             let boxes = self.detect_page_lines(&gray)?;
-            (Cow::Borrowed(&gray), boxes, 0_u16)
+            (gray, boxes, 0_u16)
         };
 
         let (w, h) = oriented.dimensions();
@@ -429,7 +429,7 @@ impl Waraqa {
 
         for &idx in indices {
             let crop = line_crop(img, all_boxes[idx], all_boxes);
-            let norm = normalize_contrast(&crop);
+            let norm = normalize_contrast_owned(crop);
             let scaled = scale_to_height(&norm, self.line_height, self.max_width);
             staged_elements = staged_elements.saturating_add(scaled.1.len());
             staged.push(scaled);
@@ -447,9 +447,9 @@ impl Waraqa {
 
     fn auto_orient_page<'a>(
         &mut self,
-        gray: &'a GrayImage,
+        gray: Cow<'a, GrayImage>,
     ) -> Result<(Cow<'a, GrayImage>, Vec<Box2D>, u16)> {
-        let boxes = self.detect_page_lines(gray)?;
+        let boxes = self.detect_page_lines(&gray)?;
         let mut ratios: Vec<f32> = boxes.iter().map(|b| b.aspect_ratio()).collect();
         let tall_vertical = boxes
             .iter()
@@ -462,32 +462,41 @@ impl Waraqa {
             || median_ratio.is_some_and(|m| m < 0.85)
             || (boxes.len() <= 2 && ink_share > 0.015);
         if !suspicious {
-            return Ok((Cow::Borrowed(gray), boxes, 0));
+            return Ok((gray, boxes, 0));
         }
 
-        let base_score = self.probe_orientation(gray, &boxes)?;
-        let mut best_gray: Cow<'a, GrayImage> = Cow::Borrowed(gray);
+        let base_score = self.probe_orientation(&gray, &boxes)?;
         let mut best_boxes = boxes;
         let mut best_angle = 0_u16;
         let mut best_score = base_score;
 
-        // `image::imageops::rotate270` is 90° CCW (`PIL.Image.ROTATE_90`) and `rotate90` is 270° CCW.
-        for angle in [90_u16, 270_u16] {
-            let rot = if angle == 90 {
-                image::imageops::rotate270(gray)
-            } else {
-                image::imageops::rotate90(gray)
-            };
-            let rb = self.detect_page_lines(&rot)?;
-            let sc = self.probe_orientation(&rot, &rb)?;
-            if sc >= 6.0 && sc > best_score && (base_score == 0.0 || sc > 1.5 * base_score) {
-                best_gray = Cow::Owned(rot);
-                best_boxes = rb;
-                best_angle = angle;
-                best_score = sc;
-            }
+        // Allocate at most one rotated grayscale buffer: start with 90° CCW (`rotate270`),
+        // flip it 180° in place to inspect 270° CCW (`rotate90`), and flip back only if 90° won.
+        let mut rot = image::imageops::rotate270(gray.as_ref());
+        let rb90 = self.detect_page_lines(&rot)?;
+        let sc90 = self.probe_orientation(&rot, &rb90)?;
+        if sc90 >= 6.0 && sc90 > best_score && (base_score == 0.0 || sc90 > 1.5 * base_score) {
+            best_boxes = rb90;
+            best_angle = 90;
+            best_score = sc90;
         }
-        Ok((best_gray, best_boxes, best_angle))
+
+        image::imageops::rotate180_in_place(&mut rot);
+        let rb270 = self.detect_page_lines(&rot)?;
+        let sc270 = self.probe_orientation(&rot, &rb270)?;
+        if sc270 >= 6.0 && sc270 > best_score && (base_score == 0.0 || sc270 > 1.5 * base_score) {
+            drop(gray);
+            return Ok((Cow::Owned(rot), rb270, 270));
+        }
+
+        if best_angle == 90 {
+            image::imageops::rotate180_in_place(&mut rot);
+            drop(gray);
+            Ok((Cow::Owned(rot), best_boxes, 90))
+        } else {
+            drop(rot);
+            Ok((gray, best_boxes, 0))
+        }
     }
 
     fn probe_orientation(&mut self, img: &GrayImage, boxes: &[Box2D]) -> Result<f32> {
@@ -1135,5 +1144,22 @@ mod tests {
             peak_staged_elements <= MAX_STAGED_ELEMENTS + DEFAULT_MAX_WIDTH * DEFAULT_LINE_HEIGHT,
             "peak staged elements {peak_staged_elements} exceeded bounded staging cap"
         );
+    }
+
+    #[test]
+    fn single_buffer_auto_orient_rotation_matches_direct_rotations() {
+        for (w, h) in [(16_u32, 12_u32), (17_u32, 13_u32), (9_u32, 20_u32)] {
+            let gray =
+                GrayImage::from_fn(w, h, |x, y| image::Luma([((x * 31 + y * 17) % 256) as u8]));
+            let direct_90ccw = image::imageops::rotate270(&gray);
+            let direct_270ccw = image::imageops::rotate90(&gray);
+
+            let mut rot = image::imageops::rotate270(&gray);
+            assert_eq!(rot, direct_90ccw);
+            image::imageops::rotate180_in_place(&mut rot);
+            assert_eq!(rot, direct_270ccw);
+            image::imageops::rotate180_in_place(&mut rot);
+            assert_eq!(rot, direct_90ccw);
+        }
     }
 }

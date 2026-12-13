@@ -1272,7 +1272,8 @@ fn run(out: &mut impl Write) -> anyhow::Result<()> {
 
     let multi = args.inputs.len() > 1;
     for path in &args.inputs {
-        let img = open_image_oriented(path)?;
+        // Release large decoded color/16-bit buffers immediately after grayscale conversion.
+        let img = DynamicImage::ImageLuma8(waraqa::into_grayscale(open_image_oriented(path)?));
         match args.mode {
             Mode::Line => {
                 let rec = ocr
