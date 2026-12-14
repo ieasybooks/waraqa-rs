@@ -23,6 +23,29 @@ fn recognizes_real_arabic_page_and_handles_blank_and_cancellation() {
     );
     models::verify(Model::V1, &model_dir).expect("pinned model verification");
 
+    // On Linux, if `ort` has already loaded the dynamic library before Waraqa builds an
+    // environment, requesting a different library path must fail without poisoning Waraqa's
+    // runtime guard so loading the actually mapped runtime immediately afterwards succeeds.
+    #[cfg(target_os = "linux")]
+    if let Some(ort_path) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
+        let _ = ort::init_from(&ort_path).expect("pre-initialize ort dynamic library");
+        let other_dir = tempfile::tempdir().expect("create tempdir");
+        let other_lib = other_dir.path().join("libonnxruntime.so");
+        std::fs::write(&other_lib, b"not-the-loaded-runtime").expect("write dummy library");
+        let Err(err) = Waraqa::load_with_runtime(
+            Model::V1,
+            &model_dir,
+            &other_lib,
+            &InferenceOptions::default(),
+        ) else {
+            panic!("expected mismatched runtime path to fail");
+        };
+        assert!(
+            matches!(err, waraqa::Error::Inference(ref msg) if msg.contains("already loaded from")),
+            "unexpected error: {err}"
+        );
+    }
+
     let mut ocr = Waraqa::load(Model::V1, &model_dir, &InferenceOptions::default())
         .expect("load Waraqa v1 ONNX sessions");
     assert_eq!(ocr.version(), "v1");

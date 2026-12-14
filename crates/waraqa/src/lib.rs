@@ -19,3 +19,4 @@ pub use inference::{
 };
 pub use models::{Model, ModelFile};
 pub use order::Box2D;
+pub use preprocess::into_grayscale;

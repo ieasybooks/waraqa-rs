@@ -13,17 +13,30 @@ use serde::{Deserialize, Serialize};
 use crate::bidi::logical_from_visual;
 use crate::error::{Error, Result};
 use crate::models::{LINES_FILE, Model};
-use crate::order::{Box2D, order_lines};
+use crate::order::{Box2D, median_sorted, order_lines};
 use crate::preprocess::{
-    MIN_LINE_WIDTH, line_crop, normalize_contrast, prepare_line_crops, scale_to_height, to_gray,
+    MIN_LINE_WIDTH, line_crop, normalize_contrast_owned, prepare_line_crops_owned, scale_to_height,
+    to_gray, to_gray_cow, validate_image_dimensions,
 };
 use crate::runtime;
 use crate::text_lines::LineDetector;
 
 const DEFAULT_LINE_HEIGHT: usize = 64;
-const WIDTH_STRIDE: usize = 4;
-const DEFAULT_MAX_WIDTH: usize = 512 * WIDTH_STRIDE;
-const BATCH_PIXELS: usize = 64 * 1024;
+const MAX_LINE_HEIGHT: usize = 1_024;
+const DEFAULT_WIDTH_STRIDE: usize = 4;
+const MAX_WIDTH_STRIDE: usize = 64;
+const DEFAULT_MAX_WIDTH: usize = 512 * DEFAULT_WIDTH_STRIDE;
+const MAX_READER_WIDTH: usize = 16_384;
+/// Maximum padded f32 elements allowed for a single reader line (`padded_width * line_height`).
+const MAX_SINGLE_LINE_ELEMENTS: usize = 4 * 1024 * 1024;
+/// Maximum lines fed into one ONNX reader batch (bounds CNN/attention activation memory).
+const MAX_BATCH_LINES: usize = 16;
+/// Maximum padded f32 elements (`batch * padded_width * line_height`) per reader batch (~2 MiB input).
+const MAX_BATCH_ELEMENTS: usize = 512 * 1024;
+/// Maximum preprocessed lines retained in RAM before flushing through the reader.
+const MAX_STAGED_LINES: usize = 64;
+/// Maximum preprocessed f32 elements retained in RAM before flushing (~8 MiB).
+const MAX_STAGED_ELEMENTS: usize = 4 * MAX_BATCH_ELEMENTS;
 const PAD_RIGHT: usize = 16;
 
 /// Configuration options for a [`Waraqa`] CPU session.
@@ -135,6 +148,7 @@ pub struct Waraqa {
     alphabet: Vec<String>,
     line_height: usize,
     max_width: usize,
+    width_stride: usize,
     version: String,
     auto_orient: bool,
 }
@@ -202,12 +216,11 @@ impl Waraqa {
         let version = meta
             .custom("version")
             .unwrap_or_else(|| model.as_str().to_owned());
-        let line_height = parse_meta_usize(meta.custom("line_height"), "line_height", 1)
-            .transpose()?
-            .unwrap_or(DEFAULT_LINE_HEIGHT);
-        let max_width = parse_meta_usize(meta.custom("max_width"), "max_width", MIN_LINE_WIDTH)
-            .transpose()?
-            .unwrap_or(DEFAULT_MAX_WIDTH);
+        let (line_height, max_width, width_stride) = parse_reader_dimensions(
+            meta.custom("line_height"),
+            meta.custom("max_width"),
+            meta.custom("width_stride"),
+        )?;
         drop(meta);
 
         let lines = if options.load_line_detector {
@@ -226,6 +239,7 @@ impl Waraqa {
             alphabet,
             line_height,
             max_width,
+            width_stride,
             version,
             auto_orient: options.auto_orient,
         })
@@ -253,76 +267,90 @@ impl Waraqa {
         images: &[DynamicImage],
         crop: LineCrop,
     ) -> Result<Vec<Recognition>> {
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::with_capacity(images.len());
-        let mut inputs: Vec<(usize, Vec<f32>)> = Vec::new();
-        for image in images {
-            let start = inputs.len();
+        let mut accumulators = vec![LineAccumulator::default(); images.len()];
+        let mut staging = LineChunkStaging::default();
+
+        for (image_idx, image) in images.iter().enumerate() {
+            validate_image_dimensions(image.width(), image.height())?;
             if image.width() == 0 || image.height() == 0 {
-                groups.push(start..start);
                 continue;
             }
             let gray = to_gray(image);
-            let crops = match crop {
-                LineCrop::None => vec![normalize_contrast(&gray)],
-                LineCrop::Single => prepare_line_crops(&gray).finish_single(),
+            match crop {
+                LineCrop::None => self.stage_line_crop(
+                    image_idx,
+                    &normalize_contrast_owned(gray),
+                    &mut staging,
+                    &mut accumulators,
+                )?,
+                LineCrop::Single => {
+                    for c in prepare_line_crops_owned(gray, false).finish_single() {
+                        self.stage_line_crop(image_idx, &c, &mut staging, &mut accumulators)?;
+                    }
+                }
                 LineCrop::AutoSplit => {
-                    let prepared = prepare_line_crops(&gray);
+                    let prepared = prepare_line_crops_owned(gray, self.lines.is_some());
                     let detected = match (self.lines.as_mut(), prepared.detection_image()) {
                         (Some(detector), Some(img)) => Some(detector.detect(img)?),
                         _ => None,
                     };
-                    prepared.finish_split(detected.as_deref())
+                    prepared.for_each_split_crop(detected.as_deref(), |c| {
+                        self.stage_line_crop(image_idx, &c, &mut staging, &mut accumulators)
+                    })?;
                 }
-            };
-            for c in &crops {
-                inputs.push(scale_to_height(c, self.line_height, self.max_width));
             }
-            groups.push(start..inputs.len());
         }
 
-        let decoded = self.recognize_preprocessed(&inputs)?;
-        let mut out = Vec::with_capacity(groups.len());
-        for g in groups {
-            if g.len() == 1 {
-                out.push(decoded[g.start].clone());
-                continue;
-            }
-            let parts: Vec<&Recognition> =
-                decoded[g].iter().filter(|r| !r.text.is_empty()).collect();
-            if parts.is_empty() {
-                out.push(Recognition::default());
-            } else {
-                let text = parts
-                    .iter()
-                    .map(|r| r.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let visual = parts
-                    .iter()
-                    .map(|r| r.visual.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let confidence =
-                    parts.iter().map(|r| r.confidence).sum::<f32>() / parts.len() as f32;
-                out.push(Recognition {
-                    text,
-                    visual,
-                    confidence,
-                });
-            }
+        if !staging.inputs.is_empty() {
+            self.flush_line_chunk(&mut staging, &mut accumulators)?;
         }
-        Ok(out)
+        Ok(accumulators
+            .into_iter()
+            .map(LineAccumulator::finish)
+            .collect())
+    }
+
+    fn stage_line_crop(
+        &mut self,
+        image_idx: usize,
+        crop_img: &GrayImage,
+        staging: &mut LineChunkStaging,
+        accumulators: &mut [LineAccumulator],
+    ) -> Result<()> {
+        let scaled = scale_to_height(crop_img, self.line_height, self.max_width);
+        staging.elements = staging.elements.saturating_add(scaled.1.len());
+        staging.inputs.push(scaled);
+        staging.owners.push(image_idx);
+        if staging.inputs.len() >= MAX_STAGED_LINES || staging.elements >= MAX_STAGED_ELEMENTS {
+            self.flush_line_chunk(staging, accumulators)?;
+        }
+        Ok(())
+    }
+
+    fn flush_line_chunk(
+        &mut self,
+        staging: &mut LineChunkStaging,
+        accumulators: &mut [LineAccumulator],
+    ) -> Result<()> {
+        let decoded = self.recognize_preprocessed(&staging.inputs)?;
+        for (owner, rec) in staging.owners.drain(..).zip(decoded) {
+            accumulators[owner].push(rec);
+        }
+        staging.inputs.clear();
+        staging.elements = 0;
+        Ok(())
     }
 
     /// Detect lines, resolve Arabic RTL reading order (including spreads & multi-column),
     /// and recognize an entire scanned page.
     pub fn recognize_page(&mut self, image: &DynamicImage) -> Result<PageResult> {
-        let gray = to_gray(image);
+        validate_image_dimensions(image.width(), image.height())?;
+        let gray = to_gray_cow(image);
         let (oriented, boxes, rotation) = if self.auto_orient {
-            self.auto_orient_page(&gray)?
+            self.auto_orient_page(gray)?
         } else {
             let boxes = self.detect_page_lines(&gray)?;
-            (Cow::Borrowed(&gray), boxes, 0_u16)
+            (gray, boxes, 0_u16)
         };
 
         let (w, h) = oriented.dimensions();
@@ -336,8 +364,7 @@ impl Waraqa {
         }
 
         let order = order_lines(&boxes, w as f32, h as f32);
-        let inputs = self.preprocess_boxes(&oriented, &boxes, &order);
-        let reads = self.recognize_preprocessed(&inputs)?;
+        let reads = self.recognize_boxes_chunked(&oriented, &boxes, &order)?;
 
         let lines = order
             .into_iter()
@@ -390,65 +417,86 @@ impl Waraqa {
         detector.detect(gray)
     }
 
-    fn preprocess_boxes(
-        &self,
+    fn recognize_boxes_chunked(
+        &mut self,
         img: &GrayImage,
         all_boxes: &[Box2D],
         indices: &[usize],
-    ) -> Vec<(usize, Vec<f32>)> {
-        indices
-            .iter()
-            .map(|&idx| {
-                let crop = line_crop(img, all_boxes[idx], all_boxes);
-                let norm = normalize_contrast(&crop);
-                scale_to_height(&norm, self.line_height, self.max_width)
-            })
-            .collect()
+    ) -> Result<Vec<Recognition>> {
+        let mut out = Vec::with_capacity(indices.len());
+        let mut staged: Vec<(usize, Vec<f32>)> = Vec::new();
+        let mut staged_elements = 0_usize;
+
+        for &idx in indices {
+            let crop = line_crop(img, all_boxes[idx], all_boxes);
+            let norm = normalize_contrast_owned(crop);
+            let scaled = scale_to_height(&norm, self.line_height, self.max_width);
+            staged_elements = staged_elements.saturating_add(scaled.1.len());
+            staged.push(scaled);
+            if staged.len() >= MAX_STAGED_LINES || staged_elements >= MAX_STAGED_ELEMENTS {
+                out.extend(self.recognize_preprocessed(&staged)?);
+                staged.clear();
+                staged_elements = 0;
+            }
+        }
+        if !staged.is_empty() {
+            out.extend(self.recognize_preprocessed(&staged)?);
+        }
+        Ok(out)
     }
 
     fn auto_orient_page<'a>(
         &mut self,
-        gray: &'a GrayImage,
+        gray: Cow<'a, GrayImage>,
     ) -> Result<(Cow<'a, GrayImage>, Vec<Box2D>, u16)> {
-        let boxes = self.detect_page_lines(gray)?;
+        let boxes = self.detect_page_lines(&gray)?;
         let mut ratios: Vec<f32> = boxes.iter().map(|b| b.aspect_ratio()).collect();
         let tall_vertical = boxes
             .iter()
             .any(|b| b.height() >= 120.0 && b.aspect_ratio() < 0.25);
         ratios.sort_by(f32::total_cmp);
-        let median_ratio = ratios.get(ratios.len() / 2).copied();
+        let median_ratio = median_sorted(&ratios);
         let ink_share = gray.as_raw().iter().filter(|&&v| v < 200).count() as f32
             / gray.as_raw().len().max(1) as f32;
         let suspicious = tall_vertical
             || median_ratio.is_some_and(|m| m < 0.85)
             || (boxes.len() <= 2 && ink_share > 0.015);
         if !suspicious {
-            return Ok((Cow::Borrowed(gray), boxes, 0));
+            return Ok((gray, boxes, 0));
         }
 
-        let base_score = self.probe_orientation(gray, &boxes)?;
-        let mut best_gray: Cow<'a, GrayImage> = Cow::Borrowed(gray);
+        let base_score = self.probe_orientation(&gray, &boxes)?;
         let mut best_boxes = boxes;
         let mut best_angle = 0_u16;
         let mut best_score = base_score;
 
-        // `image::imageops::rotate270` is 90° CCW (`PIL.Image.ROTATE_90`) and `rotate90` is 270° CCW.
-        for angle in [90_u16, 270_u16] {
-            let rot = if angle == 90 {
-                image::imageops::rotate270(gray)
-            } else {
-                image::imageops::rotate90(gray)
-            };
-            let rb = self.detect_page_lines(&rot)?;
-            let sc = self.probe_orientation(&rot, &rb)?;
-            if sc >= 6.0 && sc > best_score && (base_score == 0.0 || sc > 1.5 * base_score) {
-                best_gray = Cow::Owned(rot);
-                best_boxes = rb;
-                best_angle = angle;
-                best_score = sc;
-            }
+        // Allocate at most one rotated grayscale buffer: start with 90° CCW (`rotate270`),
+        // flip it 180° in place to inspect 270° CCW (`rotate90`), and flip back only if 90° won.
+        let mut rot = image::imageops::rotate270(gray.as_ref());
+        let rb90 = self.detect_page_lines(&rot)?;
+        let sc90 = self.probe_orientation(&rot, &rb90)?;
+        if sc90 >= 6.0 && sc90 > best_score && (base_score == 0.0 || sc90 > 1.5 * base_score) {
+            best_boxes = rb90;
+            best_angle = 90;
+            best_score = sc90;
         }
-        Ok((best_gray, best_boxes, best_angle))
+
+        image::imageops::rotate180_in_place(&mut rot);
+        let rb270 = self.detect_page_lines(&rot)?;
+        let sc270 = self.probe_orientation(&rot, &rb270)?;
+        if sc270 >= 6.0 && sc270 > best_score && (base_score == 0.0 || sc270 > 1.5 * base_score) {
+            drop(gray);
+            return Ok((Cow::Owned(rot), rb270, 270));
+        }
+
+        if best_angle == 90 {
+            image::imageops::rotate180_in_place(&mut rot);
+            drop(gray);
+            Ok((Cow::Owned(rot), best_boxes, 90))
+        } else {
+            drop(rot);
+            Ok((gray, best_boxes, 0))
+        }
     }
 
     fn probe_orientation(&mut self, img: &GrayImage, boxes: &[Box2D]) -> Result<f32> {
@@ -462,8 +510,7 @@ impl Waraqa {
         }
         horiz.sort_by(|&a, &b| boxes[b].width().total_cmp(&boxes[a].width()));
         horiz.truncate(5);
-        let inputs = self.preprocess_boxes(img, boxes, &horiz);
-        let reads = self.recognize_preprocessed(&inputs)?;
+        let reads = self.recognize_boxes_chunked(img, boxes, &horiz)?;
         Ok(reads
             .iter()
             .map(|r| r.text.trim().chars().count() as f32 * r.confidence)
@@ -476,18 +523,9 @@ impl Waraqa {
             return Ok(results);
         }
 
-        let mut order: Vec<usize> = (0..inputs.len()).collect();
-        order.sort_by_key(|&i| inputs[i].0);
-
-        let mut start = 0;
-        while start < order.len() {
-            let mut end = start + 1;
-            while end < order.len() && (end - start + 1) * inputs[order[end]].0 <= BATCH_PIXELS {
-                end += 1;
-            }
-            let batch = &order[start..end];
-            self.run_batch(batch, inputs, &mut results)?;
-            start = end;
+        let widths: Vec<usize> = inputs.iter().map(|(w, _)| *w).collect();
+        for batch in plan_batches(&widths, self.line_height, self.width_stride) {
+            self.run_batch(&batch, inputs, &mut results)?;
         }
         Ok(results)
     }
@@ -499,26 +537,8 @@ impl Waraqa {
         results: &mut [Recognition],
     ) -> Result<()> {
         let bsz = batch.len();
-        let max_w = batch
-            .iter()
-            .map(|&i| inputs[i].0)
-            .max()
-            .unwrap_or(MIN_LINE_WIDTH);
-        let width = round_up(max_w + PAD_RIGHT, WIDTH_STRIDE);
         let h = self.line_height;
-        let mut x_buf = vec![0.0_f32; bsz * h * width];
-        let mut widths = Vec::with_capacity(bsz);
-
-        for (row, &idx) in batch.iter().enumerate() {
-            let (w, ref ink) = inputs[idx];
-            widths.push(w as i64);
-            let row_offset = row * h * width;
-            for y in 0..h {
-                let dst = row_offset + y * width;
-                let src = y * w;
-                x_buf[dst..dst + w].copy_from_slice(&ink[src..src + w]);
-            }
-        }
+        let (width, x_buf, widths) = pack_batch_tensor(batch, inputs, h, self.width_stride)?;
 
         let img_tensor = Tensor::from_array(([bsz, 1, h, width], x_buf))
             .map_err(|e| Error::Inference(e.to_string()))?;
@@ -589,18 +609,180 @@ impl Waraqa {
     }
 }
 
-fn parse_meta_usize(raw: Option<String>, key: &str, min: usize) -> Option<Result<usize>> {
+#[derive(Default)]
+struct LineChunkStaging {
+    inputs: Vec<(usize, Vec<f32>)>,
+    owners: Vec<usize>,
+    elements: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LineAccumulator {
+    total_crops: usize,
+    first: Option<Recognition>,
+    non_empty_count: usize,
+    text: String,
+    visual: String,
+    confidence_sum: f32,
+}
+
+impl LineAccumulator {
+    fn push(&mut self, rec: Recognition) {
+        self.total_crops += 1;
+        if !rec.text.is_empty() {
+            if self.non_empty_count > 0 {
+                self.text.push('\n');
+                self.visual.push('\n');
+            }
+            self.text.push_str(&rec.text);
+            self.visual.push_str(&rec.visual);
+            self.confidence_sum += rec.confidence;
+            self.non_empty_count += 1;
+        }
+        if self.total_crops == 1 {
+            self.first = Some(rec);
+        } else {
+            self.first = None;
+        }
+    }
+
+    fn finish(self) -> Recognition {
+        if self.total_crops == 1 {
+            return self.first.unwrap_or_default();
+        }
+        if self.non_empty_count == 0 {
+            return Recognition::default();
+        }
+        Recognition {
+            text: self.text,
+            visual: self.visual,
+            confidence: self.confidence_sum / self.non_empty_count as f32,
+        }
+    }
+}
+
+fn parse_meta_usize(
+    raw: Option<String>,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Option<Result<usize>> {
     raw.map(|value| {
         let parsed = value
             .parse::<usize>()
             .map_err(|_| Error::Model(format!("invalid '{key}' metadata: {value:?}")))?;
-        if parsed < min {
+        if parsed < min || parsed > max {
             return Err(Error::Model(format!(
-                "metadata '{key}' must be at least {min}, got {parsed}"
+                "metadata '{key}' must be between {min} and {max}, got {parsed}"
             )));
         }
         Ok(parsed)
     })
+}
+
+fn parse_reader_dimensions(
+    line_height_raw: Option<String>,
+    max_width_raw: Option<String>,
+    width_stride_raw: Option<String>,
+) -> Result<(usize, usize, usize)> {
+    let line_height = parse_meta_usize(line_height_raw, "line_height", 1, MAX_LINE_HEIGHT)
+        .transpose()?
+        .unwrap_or(DEFAULT_LINE_HEIGHT);
+    let max_width = parse_meta_usize(max_width_raw, "max_width", MIN_LINE_WIDTH, MAX_READER_WIDTH)
+        .transpose()?
+        .unwrap_or(DEFAULT_MAX_WIDTH);
+    let width_stride = parse_meta_usize(width_stride_raw, "width_stride", 1, MAX_WIDTH_STRIDE)
+        .transpose()?
+        .unwrap_or(DEFAULT_WIDTH_STRIDE);
+
+    u32::try_from(line_height)
+        .map_err(|_| Error::Model(format!("metadata 'line_height' exceeds u32: {line_height}")))?;
+    u32::try_from(max_width)
+        .map_err(|_| Error::Model(format!("metadata 'max_width' exceeds u32: {max_width}")))?;
+
+    let single_line_elements = padded_batch_elements(1, max_width, line_height, width_stride)
+        .ok_or_else(|| {
+            Error::Model(format!(
+                "reader metadata dimensions overflow ({line_height}x{max_width}, stride {width_stride})"
+            ))
+        })?;
+    if single_line_elements > MAX_SINGLE_LINE_ELEMENTS {
+        return Err(Error::Model(format!(
+            "reader metadata single-line tensor size {single_line_elements} ({line_height}x{max_width}) exceeds maximum {MAX_SINGLE_LINE_ELEMENTS}"
+        )));
+    }
+    Ok((line_height, max_width, width_stride))
+}
+
+fn pack_batch_tensor(
+    batch: &[usize],
+    inputs: &[(usize, Vec<f32>)],
+    line_height: usize,
+    width_stride: usize,
+) -> Result<(usize, Vec<f32>, Vec<i64>)> {
+    if batch.is_empty() || line_height == 0 || width_stride == 0 {
+        return Err(Error::Inference(
+            "invalid empty batch or zero reader dimensions".into(),
+        ));
+    }
+    let max_w = batch
+        .iter()
+        .map(|&idx| {
+            inputs
+                .get(idx)
+                .map(|(w, _)| *w)
+                .ok_or_else(|| Error::Inference(format!("batch index {idx} out of bounds")))
+        })
+        .collect::<Result<Vec<usize>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(MIN_LINE_WIDTH);
+    let width = max_w
+        .checked_add(PAD_RIGHT)
+        .and_then(|w| w.checked_next_multiple_of(width_stride))
+        .ok_or_else(|| {
+            Error::Inference(format!("padded batch width overflow for max_w={max_w}"))
+        })?;
+    let row_stride = line_height.checked_mul(width).ok_or_else(|| {
+        Error::Inference(format!("batch row stride overflow ({line_height}x{width})"))
+    })?;
+    let total = batch.len().checked_mul(row_stride).ok_or_else(|| {
+        Error::Inference(format!(
+            "batch tensor allocation overflow ({}x{line_height}x{width})",
+            batch.len()
+        ))
+    })?;
+    let max_total = MAX_BATCH_ELEMENTS.max(MAX_SINGLE_LINE_ELEMENTS);
+    if total > max_total {
+        return Err(Error::Inference(format!(
+            "batch tensor element count {total} exceeds limit {max_total}"
+        )));
+    }
+
+    let mut x_buf = vec![0.0_f32; total];
+    let mut widths = Vec::with_capacity(batch.len());
+    for (row, &idx) in batch.iter().enumerate() {
+        let (w, ref ink) = inputs[idx];
+        let expected_len = line_height.checked_mul(w).ok_or_else(|| {
+            Error::Inference(format!("line buffer size overflow ({line_height}x{w})"))
+        })?;
+        if w > width || ink.len() != expected_len {
+            return Err(Error::Inference(format!(
+                "preprocessed line length {} does not match {line_height}x{w} (padded width {width})",
+                ink.len()
+            )));
+        }
+        let w_i64 = i64::try_from(w)
+            .map_err(|_| Error::Inference(format!("line width {w} exceeds i64")))?;
+        widths.push(w_i64);
+        let row_offset = row * row_stride;
+        for y in 0..line_height {
+            let dst = row_offset + y * width;
+            let src = y * w;
+            x_buf[dst..dst + w].copy_from_slice(&ink[src..src + w]);
+        }
+    }
+    Ok((width, x_buf, widths))
 }
 
 fn ctc_decode(
@@ -638,8 +820,49 @@ fn ctc_decode(
     (out, confs)
 }
 
-const fn round_up(n: usize, multiple: usize) -> usize {
-    n.div_ceil(multiple) * multiple
+fn padded_batch_elements(
+    batch_len: usize,
+    max_width: usize,
+    line_height: usize,
+    width_stride: usize,
+) -> Option<usize> {
+    if width_stride == 0 {
+        return None;
+    }
+    let padded_width = max_width
+        .checked_add(PAD_RIGHT)?
+        .checked_next_multiple_of(width_stride)?;
+    batch_len
+        .checked_mul(padded_width)?
+        .checked_mul(line_height)
+}
+
+fn plan_batches(widths: &[usize], line_height: usize, width_stride: usize) -> Vec<Vec<usize>> {
+    if widths.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_by_key(|&i| widths[i]);
+
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && (end - start) < MAX_BATCH_LINES {
+            let next_len = end - start + 1;
+            let next_max_w = widths[order[end]];
+            if padded_batch_elements(next_len, next_max_w, line_height, width_stride)
+                .is_some_and(|elements| elements <= MAX_BATCH_ELEMENTS)
+            {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        batches.push(order[start..end].to_vec());
+        start = end;
+    }
+    batches
 }
 
 #[cfg(test)]
@@ -717,5 +940,226 @@ mod tests {
             ],
         };
         assert_eq!(page.text(), "السطر الأول\nالسطر الثاني");
+    }
+
+    #[test]
+    fn plan_batches_bounds_line_count_and_padded_tensor_elements() {
+        // 8_192 narrow lines (width = 8) must never collapse into one giant batch.
+        let narrow = vec![MIN_LINE_WIDTH; 8_192];
+        let narrow_batches = plan_batches(&narrow, DEFAULT_LINE_HEIGHT, DEFAULT_WIDTH_STRIDE);
+        assert_eq!(narrow_batches.len(), 8_192 / MAX_BATCH_LINES);
+        for batch in &narrow_batches {
+            assert!(batch.len() <= MAX_BATCH_LINES);
+        }
+
+        // 32 wide lines (width = 2048) must split so padded elements stay <= MAX_BATCH_ELEMENTS.
+        let wide = vec![DEFAULT_MAX_WIDTH; 32];
+        let wide_batches = plan_batches(&wide, DEFAULT_LINE_HEIGHT, DEFAULT_WIDTH_STRIDE);
+        assert!(wide_batches.len() >= 8);
+        for batch in &wide_batches {
+            assert!(batch.len() <= MAX_BATCH_LINES);
+            let max_w = batch.iter().map(|&i| wide[i]).max().unwrap();
+            let elems = padded_batch_elements(
+                batch.len(),
+                max_w,
+                DEFAULT_LINE_HEIGHT,
+                DEFAULT_WIDTH_STRIDE,
+            )
+            .unwrap();
+            assert!(
+                elems <= MAX_BATCH_ELEMENTS,
+                "batch of {} lines ({elems} elems) exceeded {MAX_BATCH_ELEMENTS}",
+                batch.len()
+            );
+        }
+
+        // Larger line_height shrinks batch sizes proportionally to keep tensor memory bounded.
+        let tall_batches = plan_batches(&vec![512; 32], 256, DEFAULT_WIDTH_STRIDE);
+        for batch in &tall_batches {
+            let elems = padded_batch_elements(batch.len(), 512, 256, DEFAULT_WIDTH_STRIDE).unwrap();
+            assert!(elems <= MAX_BATCH_ELEMENTS);
+        }
+
+        // Mixed widths preserve every input index exactly once.
+        let mixed: Vec<usize> = (0..50).map(|i| 16 + (i * 41) % 2000).collect();
+        let mut seen: Vec<usize> = plan_batches(&mixed, DEFAULT_LINE_HEIGHT, DEFAULT_WIDTH_STRIDE)
+            .into_iter()
+            .flatten()
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parse_reader_dimensions_rejects_malformed_and_oversized_metadata() {
+        assert_eq!(
+            parse_reader_dimensions(None, None, None).unwrap(),
+            (DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH, DEFAULT_WIDTH_STRIDE)
+        );
+        assert_eq!(
+            parse_reader_dimensions(Some("64".into()), Some("2048".into()), Some("8".into()),)
+                .unwrap(),
+            (64, 2048, 8)
+        );
+        for (lh, mw, ws) in [
+            (Some("0"), None, None),
+            (Some("not-a-num"), None, None),
+            (Some("999999999999999999999"), None, None),
+            (Some("2048"), None, None),
+            (None, Some("4"), None),
+            (None, Some("100000"), None),
+            (None, None, Some("0")),
+            (None, None, Some("128")),
+            // Combined product exceeds MAX_SINGLE_LINE_ELEMENTS (1024 * 16384 = 16M > 4M).
+            (Some("1024"), Some("16384"), None),
+        ] {
+            assert!(
+                matches!(
+                    parse_reader_dimensions(
+                        lh.map(str::to_owned),
+                        mw.map(str::to_owned),
+                        ws.map(str::to_owned),
+                    ),
+                    Err(Error::Model(_))
+                ),
+                "expected Error::Model for ({lh:?}, {mw:?}, {ws:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_batch_tensor_rejects_overflow_and_mismatched_line_buffers() {
+        let valid_inputs = vec![(8_usize, vec![0.5_f32; 8 * 4])];
+        let (padded_w, buf, widths) = pack_batch_tensor(&[0], &valid_inputs, 4, 4).unwrap();
+        assert_eq!(padded_w, 24);
+        assert_eq!(buf.len(), 4 * 24);
+        assert_eq!(widths, vec![8]);
+
+        // Mismatched ink buffer length returns Error::Inference instead of panicking.
+        let short_inputs = vec![(16_usize, vec![0.0_f32; 10])];
+        assert!(matches!(
+            pack_batch_tensor(&[0], &short_inputs, 4, 4),
+            Err(Error::Inference(_))
+        ));
+
+        // Width arithmetic overflow returns Error::Inference cleanly.
+        let huge_width = vec![(usize::MAX, Vec::new())];
+        assert!(matches!(
+            pack_batch_tensor(&[0], &huge_width, 64, 4),
+            Err(Error::Inference(_))
+        ));
+
+        // Out-of-bounds batch index returns Error::Inference cleanly.
+        assert!(matches!(
+            pack_batch_tensor(&[5], &valid_inputs, 4, 4),
+            Err(Error::Inference(_))
+        ));
+    }
+
+    #[test]
+    fn line_accumulator_preserves_single_and_multiline_semantics() {
+        // Zero crops -> default empty recognition.
+        assert_eq!(LineAccumulator::default().finish(), Recognition::default());
+
+        // Single crop returns verbatim.
+        let mut single = LineAccumulator::default();
+        let rec = Recognition {
+            text: "مرحبا".into(),
+            visual: "ابحرم".into(),
+            confidence: 0.9,
+        };
+        single.push(rec.clone());
+        assert_eq!(single.finish(), rec);
+
+        // Multiple crops across chunk boundaries skip empty crops and average non-empty confidences.
+        let mut multi = LineAccumulator::default();
+        multi.push(Recognition {
+            text: "السطر الأول".into(),
+            visual: "v1".into(),
+            confidence: 0.8,
+        });
+        multi.push(Recognition::default());
+        multi.push(Recognition {
+            text: "السطر الثاني".into(),
+            visual: "v2".into(),
+            confidence: 1.0,
+        });
+        let merged = multi.finish();
+        assert_eq!(merged.text, "السطر الأول\nالسطر الثاني");
+        assert_eq!(merged.visual, "v1\nv2");
+        assert!((merged.confidence - 0.9).abs() < 1e-6);
+
+        // All-empty multi-crop input collapses to default recognition.
+        let mut all_empty = LineAccumulator::default();
+        all_empty.push(Recognition::default());
+        all_empty.push(Recognition::default());
+        assert_eq!(all_empty.finish(), Recognition::default());
+    }
+
+    #[test]
+    fn streaming_autosplit_flushes_inside_single_image_crop_loop() {
+        // Synthetic 32x900 image with 300 1px horizontal stripes separated by 2 white rows
+        // (far exceeding MAX_STAGED_LINES = 64 so flushes must occur inside the per-crop loop).
+        let mut img = GrayImage::from_pixel(32, 900, image::Luma([255]));
+        for band in 0..300_u32 {
+            let y = band * 3 + 1;
+            for x in 2..30 {
+                img.put_pixel(x, y, image::Luma([0]));
+            }
+        }
+        let mut staging = LineChunkStaging::default();
+        let mut total_crops = 0_usize;
+        let mut flush_count = 0_usize;
+        let mut peak_staged_lines = 0_usize;
+        let mut peak_staged_elements = 0_usize;
+
+        crate::preprocess::prepare_line_crops(&img)
+            .for_each_split_crop(None, |crop| {
+                let scaled = scale_to_height(&crop, DEFAULT_LINE_HEIGHT, DEFAULT_MAX_WIDTH);
+                staging.elements = staging.elements.saturating_add(scaled.1.len());
+                staging.inputs.push(scaled);
+                staging.owners.push(0);
+                total_crops += 1;
+                peak_staged_lines = peak_staged_lines.max(staging.inputs.len());
+                peak_staged_elements = peak_staged_elements.max(staging.elements);
+                if staging.inputs.len() >= MAX_STAGED_LINES
+                    || staging.elements >= MAX_STAGED_ELEMENTS
+                {
+                    flush_count += 1;
+                    staging.inputs.clear();
+                    staging.owners.clear();
+                    staging.elements = 0;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(total_crops, 300);
+        assert!(
+            flush_count >= 4,
+            "expected incremental flushes, got {flush_count}"
+        );
+        assert!(peak_staged_lines <= MAX_STAGED_LINES);
+        assert!(
+            peak_staged_elements <= MAX_STAGED_ELEMENTS + DEFAULT_MAX_WIDTH * DEFAULT_LINE_HEIGHT,
+            "peak staged elements {peak_staged_elements} exceeded bounded staging cap"
+        );
+    }
+
+    #[test]
+    fn single_buffer_auto_orient_rotation_matches_direct_rotations() {
+        for (w, h) in [(16_u32, 12_u32), (17_u32, 13_u32), (9_u32, 20_u32)] {
+            let gray =
+                GrayImage::from_fn(w, h, |x, y| image::Luma([((x * 31 + y * 17) % 256) as u8]));
+            let direct_90ccw = image::imageops::rotate270(&gray);
+            let direct_270ccw = image::imageops::rotate90(&gray);
+
+            let mut rot = image::imageops::rotate270(&gray);
+            assert_eq!(rot, direct_90ccw);
+            image::imageops::rotate180_in_place(&mut rot);
+            assert_eq!(rot, direct_270ccw);
+            image::imageops::rotate180_in_place(&mut rot);
+            assert_eq!(rot, direct_90ccw);
+        }
     }
 }

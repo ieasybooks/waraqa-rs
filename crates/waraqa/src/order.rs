@@ -71,13 +71,22 @@ impl Box2D {
     }
 }
 
-fn median_line_height(boxes: &[Box2D]) -> f32 {
-    if boxes.is_empty() {
-        return 1.0;
+pub(crate) fn median_sorted(sorted: &[f32]) -> Option<f32> {
+    if sorted.is_empty() {
+        return None;
     }
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some(f32::midpoint(sorted[mid - 1], sorted[mid]))
+    } else {
+        Some(sorted[mid])
+    }
+}
+
+fn median_line_height(boxes: &[Box2D]) -> f32 {
     let mut hs: Vec<f32> = boxes.iter().map(|b| b.height()).collect();
     hs.sort_by(f32::total_cmp);
-    hs[hs.len() / 2].max(1.0)
+    median_sorted(&hs).unwrap_or(1.0).max(1.0)
 }
 
 fn split_spread(boxes: &[Box2D], width: f32, height: f32) -> Option<(Vec<usize>, Vec<usize>)> {
@@ -218,6 +227,166 @@ fn emit_band(band: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
     out
 }
 
+fn group_rows(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Vec<usize>> {
+    let mut sorted = ids.to_vec();
+    sorted.sort_by(|&a, &b| boxes[a].cy().total_cmp(&boxes[b].cy()));
+    let mut out: Vec<(f32, Vec<usize>)> = Vec::new();
+    for i in sorted {
+        let cy = boxes[i].cy();
+        if let Some((row_cy, members)) = out.last_mut()
+            && (cy - *row_cy).abs() < 0.5 * hm
+        {
+            members.push(i);
+        } else {
+            out.push((cy, vec![i]));
+        }
+    }
+    out.into_iter().map(|(_, members)| members).collect()
+}
+
+fn detect_columns(candidates: &[usize], boxes: &[Box2D], hm: f32) -> Vec<Box2D> {
+    let mut cols: Vec<Vec<usize>> = columns(candidates, boxes, hm)
+        .into_iter()
+        .filter(|c| c.len() >= 2)
+        .collect();
+    if cols.len() >= 3 {
+        // Drop stacks of vertically isolated gutter headings that never share a y-band
+        // with any line in another column (matches Python `rules.py:_detect_columns`).
+        let filtered: Vec<Vec<usize>> = cols
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, col)| {
+                let shares_band = col.iter().any(|&i| {
+                    let bi = boxes[i];
+                    cols.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != idx
+                            && other
+                                .iter()
+                                .any(|&j| bi.y0 < boxes[j].y1 && bi.y1 > boxes[j].y0)
+                    })
+                });
+                shares_band.then(|| col.clone())
+            })
+            .collect();
+        if filtered.len() >= 2 {
+            cols = filtered;
+        }
+    }
+    if cols.len() < 2 {
+        return Vec::new();
+    }
+    let bounds: Vec<Box2D> = cols
+        .iter()
+        .filter_map(|c| Box2D::union_all(c.iter().map(|&i| boxes[i])))
+        .collect();
+    let has_side_by_side = bounds.iter().enumerate().any(|(idx, a)| {
+        bounds[idx + 1..]
+            .iter()
+            .any(|b| a.y0.max(b.y0) < a.y1.min(b.y1))
+    });
+    if has_side_by_side { bounds } else { Vec::new() }
+}
+
+/// Stage 3 fallback for staggered two-column layouts with narrow bridging lines:
+/// find the gutter x-coordinate in the middle 50% of the span that minimizes crossings.
+fn detect_gutter_valley_columns(
+    narrow: &[usize],
+    boxes: &[Box2D],
+    part_bounds: Box2D,
+    hm: f32,
+) -> Vec<Box2D> {
+    if narrow.len() < 4 {
+        return Vec::new();
+    }
+    let span_w = part_bounds.width().max(1.0);
+    let lo = part_bounds.x0 + 0.25 * span_w;
+    let hi = part_bounds.x1 - 0.25 * span_w;
+    if hi <= lo {
+        return Vec::new();
+    }
+
+    let mut stops = Vec::with_capacity(narrow.len() * 2 + 2);
+    stops.push(lo);
+    stops.push(hi);
+    for &i in narrow {
+        let b = boxes[i];
+        if b.x0 > lo && b.x0 < hi {
+            stops.push(b.x0);
+        }
+        if b.x1 > lo && b.x1 < hi {
+            stops.push(b.x1);
+        }
+    }
+    stops.sort_by(f32::total_cmp);
+
+    let mut runs: Vec<(f32, f32, usize)> = Vec::new();
+    for pair in stops.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b - a <= 1e-6 {
+            continue;
+        }
+        let mid = f32::midpoint(a, b);
+        let count = narrow
+            .iter()
+            .filter(|&&i| boxes[i].x0 < mid && mid < boxes[i].x1)
+            .count();
+        if let Some(last) = runs.last_mut()
+            && last.2 == count
+        {
+            last.1 = b;
+        } else {
+            runs.push((a, b, count));
+        }
+    }
+    let Some(min_cross) = runs.iter().map(|&(_, _, c)| c).min() else {
+        return Vec::new();
+    };
+    let Some(&(best_a, best_b, _)) = runs
+        .iter()
+        .filter(|&&(_, _, c)| c == min_cross)
+        .max_by(|&&(a0, b0, _), &&(a1, b1, _)| (b0 - a0).total_cmp(&(b1 - a1)))
+    else {
+        return Vec::new();
+    };
+    let gx = f32::midpoint(best_a, best_b);
+
+    let mut left_side = Vec::new();
+    let mut right_side = Vec::new();
+    let mut crossers = 0_usize;
+    for &i in narrow {
+        let b = boxes[i];
+        let fits_left = b.x1 <= gx + 0.2 * hm;
+        let fits_right = b.x0 >= gx - 0.2 * hm;
+        if fits_left && !fits_right {
+            left_side.push(i);
+        } else if fits_right && !fits_left {
+            right_side.push(i);
+        } else {
+            crossers += 1;
+        }
+    }
+    if left_side.len() < 2
+        || right_side.len() < 2
+        || crossers >= left_side.len().min(right_side.len())
+    {
+        return Vec::new();
+    }
+    let Some(left_bounds) = Box2D::union_all(left_side.iter().map(|&i| boxes[i])) else {
+        return Vec::new();
+    };
+    let Some(right_bounds) = Box2D::union_all(right_side.iter().map(|&i| boxes[i])) else {
+        return Vec::new();
+    };
+    let separated = left_bounds.x1 < right_bounds.x0 - 0.4 * hm;
+    let overlaps_vertically =
+        left_bounds.y0.max(right_bounds.y0) < left_bounds.y1.min(right_bounds.y1);
+    if separated && overlaps_vertically {
+        vec![right_bounds, left_bounds]
+    } else {
+        Vec::new()
+    }
+}
+
 fn order_page_part(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
     if ids.len() < 3 {
         return emit_band(ids, boxes, hm);
@@ -232,27 +401,32 @@ fn order_page_part(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
         .copied()
         .filter(|&i| boxes[i].width() < 0.58 * span_w)
         .collect();
-    let narrow_cols: Vec<Vec<usize>> = columns(&narrow, boxes, hm)
-        .into_iter()
-        .filter(|c| c.len() >= 2)
-        .collect();
-    if narrow_cols.len() < 2 {
+
+    // Stage 1: direct clustering of narrow lines.
+    let mut col_bounds = detect_columns(&narrow, boxes, hm);
+    // Stage 2: paired-row fallback so standalone centered headings cannot bridge columns.
+    if col_bounds.is_empty() {
+        let paired: Vec<usize> = group_rows(&narrow, boxes, hm)
+            .into_iter()
+            .filter(|row| row.len() >= 2)
+            .flatten()
+            .collect();
+        col_bounds = detect_columns(&paired, boxes, hm);
+    }
+    // Stage 3: gutter-valley fallback for staggered columns with narrow bridging lines.
+    if col_bounds.is_empty() {
+        col_bounds = detect_gutter_valley_columns(&narrow, boxes, part_bounds, hm);
+    }
+    if col_bounds.len() < 2 {
         return emit_band(ids, boxes, hm);
     }
 
-    let col_bounds: Vec<Box2D> = narrow_cols
-        .iter()
-        .filter_map(|c| Box2D::union_all(c.iter().map(|&i| boxes[i])))
+    let mut sorted_cols = col_bounds.clone();
+    sorted_cols.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let gutters: Vec<(f32, f32)> = sorted_cols
+        .windows(2)
+        .filter_map(|pair| (pair[1].x0 > pair[0].x1).then_some((pair[0].x1, pair[1].x0)))
         .collect();
-
-    let has_side_by_side = col_bounds.iter().enumerate().any(|(idx, a)| {
-        col_bounds[idx + 1..]
-            .iter()
-            .any(|b| a.y0.max(b.y0) < a.y1.min(b.y1))
-    });
-    if !has_side_by_side {
-        return emit_band(ids, boxes, hm);
-    }
 
     let mut spanning: Vec<usize> = ids
         .iter()
@@ -263,7 +437,21 @@ fn order_page_part(ids: &[usize], boxes: &[Box2D], hm: f32) -> Vec<usize> {
                 .iter()
                 .filter(|col| eb.x1.min(col.x1) - eb.x0.max(col.x0) > 0.2 * hm)
                 .count();
-            overlaps >= 2
+            if overlaps >= 2 {
+                return true;
+            }
+            let cx = eb.cx();
+            let in_gutter = gutters.iter().any(|&(gx0, gx1)| gx0 <= cx && cx <= gx1);
+            if !in_gutter || eb.width() < 1.2 * hm {
+                return false;
+            }
+            !ids.iter().any(|&j| {
+                if j == i {
+                    return false;
+                }
+                let ob = boxes[j];
+                ob.y0.max(eb.y0) < ob.y1.min(eb.y1) || (ob.cy() - eb.cy()).abs() < 0.5 * hm
+            })
         })
         .collect();
 
@@ -363,5 +551,134 @@ mod tests {
             Box2D::new(20.0, 330.0, 390.0, 370.0), // 5: cx = 205 (< 228)
         ];
         assert_eq!(order_lines(&boxes, 456.0, 402.0), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn narrow_centered_headings_do_not_merge_two_columns() {
+        // Two sections separated by narrow centered headings (width 400 < 0.58 * 800 = 464).
+        let boxes = vec![
+            Box2D::new(300.0, 80.0, 700.0, 115.0), // 0: section 1 narrow centered heading
+            Box2D::new(540.0, 170.0, 900.0, 205.0), // 1: s1 right 1
+            Box2D::new(100.0, 170.0, 460.0, 205.0), // 2: s1 left 1
+            Box2D::new(540.0, 230.0, 900.0, 265.0), // 3: s1 right 2
+            Box2D::new(100.0, 230.0, 460.0, 265.0), // 4: s1 left 2
+            Box2D::new(300.0, 340.0, 700.0, 375.0), // 5: section 2 narrow centered heading
+            Box2D::new(540.0, 430.0, 900.0, 465.0), // 6: s2 right 1
+            Box2D::new(100.0, 430.0, 460.0, 465.0), // 7: s2 left 1
+            Box2D::new(540.0, 490.0, 900.0, 525.0), // 8: s2 right 2
+            Box2D::new(100.0, 490.0, 460.0, 525.0), // 9: s2 left 2
+        ];
+        assert_eq!(
+            order_lines(&boxes, 1000.0, 1400.0),
+            vec![0, 1, 3, 2, 4, 5, 6, 8, 7, 9]
+        );
+    }
+
+    #[test]
+    fn staggered_two_columns_with_narrow_centered_heading_use_gutter_valley() {
+        // Every left-column line is offset vertically by 30px (> 0.5 * 35) from right-column lines
+        // so paired-row grouping finds no 2-line rows; Stage 3 gutter valley must recover both cols.
+        let boxes = vec![
+            Box2D::new(300.0, 80.0, 700.0, 115.0), // 0: top narrow centered heading
+            Box2D::new(540.0, 160.0, 900.0, 195.0), // 1: s1 right 1
+            Box2D::new(100.0, 190.0, 460.0, 225.0), // 2: s1 left 1 (staggered)
+            Box2D::new(540.0, 240.0, 900.0, 275.0), // 3: s1 right 2
+            Box2D::new(100.0, 270.0, 460.0, 305.0), // 4: s1 left 2 (staggered)
+            Box2D::new(300.0, 360.0, 700.0, 395.0), // 5: middle narrow centered heading
+            Box2D::new(540.0, 440.0, 900.0, 475.0), // 6: s2 right 1
+            Box2D::new(100.0, 470.0, 460.0, 505.0), // 7: s2 left 1 (staggered)
+            Box2D::new(540.0, 520.0, 900.0, 555.0), // 8: s2 right 2
+            Box2D::new(100.0, 550.0, 460.0, 585.0), // 9: s2 left 2 (staggered)
+        ];
+        assert_eq!(
+            order_lines(&boxes, 1000.0, 1400.0),
+            vec![0, 1, 3, 2, 4, 5, 6, 8, 7, 9]
+        );
+    }
+
+    #[test]
+    fn super_short_gutter_heading_divides_sections_but_tiny_speckle_does_not() {
+        // Heading 470..530 (width 60 >= 1.2 * 35 = 42) sits wholly inside gutter 460..540.
+        let boxes = vec![
+            Box2D::new(540.0, 160.0, 900.0, 195.0), // 0: s1 right 1
+            Box2D::new(100.0, 160.0, 460.0, 195.0), // 1: s1 left 1
+            Box2D::new(540.0, 220.0, 900.0, 255.0), // 2: s1 right 2
+            Box2D::new(100.0, 220.0, 460.0, 255.0), // 3: s1 left 2
+            Box2D::new(470.0, 320.0, 530.0, 355.0), // 4: super-short gutter heading
+            Box2D::new(540.0, 420.0, 900.0, 455.0), // 5: s2 right 1
+            Box2D::new(100.0, 420.0, 460.0, 455.0), // 6: s2 left 1
+            Box2D::new(540.0, 480.0, 900.0, 515.0), // 7: s2 right 2
+            Box2D::new(100.0, 480.0, 460.0, 515.0), // 8: s2 left 2
+        ];
+        assert_eq!(
+            order_lines(&boxes, 1000.0, 1400.0),
+            vec![0, 2, 1, 3, 4, 5, 7, 6, 8]
+        );
+
+        // Replace the heading with a tiny smudge (width 16 < 1.2 * 35): must NOT divide sections,
+        // so the full right column reads before the smudge and the full left column.
+        let mut with_speckle = boxes;
+        with_speckle[4] = Box2D::new(492.0, 320.0, 508.0, 355.0);
+        assert_eq!(
+            order_lines(&with_speckle, 1000.0, 1400.0),
+            vec![0, 2, 5, 7, 4, 1, 3, 6, 8]
+        );
+    }
+
+    #[test]
+    fn column_local_heading_stays_inside_right_column() {
+        // Heading 600..840 sits strictly inside the right column (540..900) and must not split
+        // the page into horizontal bands across both columns.
+        let boxes = vec![
+            Box2D::new(540.0, 160.0, 900.0, 195.0), // 0: right 1
+            Box2D::new(100.0, 160.0, 460.0, 195.0), // 1: left 1
+            Box2D::new(540.0, 220.0, 900.0, 255.0), // 2: right 2
+            Box2D::new(100.0, 220.0, 460.0, 255.0), // 3: left 2
+            Box2D::new(600.0, 320.0, 840.0, 355.0), // 4: right-column local heading
+            Box2D::new(540.0, 420.0, 900.0, 455.0), // 5: right 3
+            Box2D::new(100.0, 420.0, 460.0, 455.0), // 6: left 3
+            Box2D::new(540.0, 480.0, 900.0, 515.0), // 7: right 4
+            Box2D::new(100.0, 480.0, 460.0, 515.0), // 8: left 4
+        ];
+        assert_eq!(
+            order_lines(&boxes, 1000.0, 1400.0),
+            vec![0, 2, 4, 5, 7, 1, 3, 6, 8]
+        );
+    }
+
+    #[test]
+    fn repeated_gutter_headings_divide_sections_instead_of_forming_third_column() {
+        // Exact 10-box geometry from Python `test_turath_book_pipeline.py:1780`:
+        // two vertically isolated narrow gutter headings (470..530) separating two 2-column sections.
+        let boxes = vec![
+            Box2D::new(470.0, 40.0, 530.0, 72.0), // 0: section 1 gutter heading
+            Box2D::new(540.0, 110.0, 900.0, 140.0), // 1: s1 right 1
+            Box2D::new(540.0, 155.0, 900.0, 185.0), // 2: s1 right 2
+            Box2D::new(100.0, 110.0, 460.0, 140.0), // 3: s1 left 1
+            Box2D::new(100.0, 155.0, 460.0, 185.0), // 4: s1 left 2
+            Box2D::new(470.0, 250.0, 530.0, 282.0), // 5: section 2 gutter heading
+            Box2D::new(540.0, 320.0, 900.0, 350.0), // 6: s2 right 1
+            Box2D::new(540.0, 365.0, 900.0, 395.0), // 7: s2 right 2
+            Box2D::new(100.0, 320.0, 460.0, 350.0), // 8: s2 left 1
+            Box2D::new(100.0, 365.0, 460.0, 395.0), // 9: s2 left 2
+        ];
+        assert_eq!(
+            order_lines(&boxes, 1000.0, 1400.0),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+    }
+
+    #[test]
+    fn median_sorted_averages_two_middle_elements_for_even_slices() {
+        assert_eq!(median_sorted(&[]), None);
+        assert_eq!(median_sorted(&[3.0]), Some(3.0));
+        assert!((median_sorted(&[0.5, 0.7, 0.9, 1.1]).unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(median_sorted(&[0.5, 0.7, 1.1]), Some(0.7));
+
+        let boxes = [
+            Box2D::new(0.0, 0.0, 100.0, 20.0),
+            Box2D::new(0.0, 30.0, 100.0, 70.0),
+        ];
+        assert!((median_line_height(&boxes) - 30.0).abs() < 1e-6);
     }
 }
